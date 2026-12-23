@@ -1,7 +1,7 @@
 export type ZeroHeroIndex = 'NIFTY' | 'SENSEX';
 export type OptionSide = 'CE' | 'PE';
 export type AccountSlot = 1 | 2 | 3 | 4;
-export type ExecutionMode = 'PAPER' | 'LIVE_MANUAL' | 'LIVE_AUTO';
+export type ExecutionMode = 'LIVE_MANUAL' | 'LIVE_AUTO';
 export type OrderExecutionPolicy = 'MARKET' | 'LIMIT_IOC' | 'LIMIT_BUFFER';
 export type CapitalSizingMode = 'COMPOUNDING_PCT' | 'FIXED_CAPITAL_PCT' | 'FIXED_LOTS';
 

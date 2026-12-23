@@ -96,8 +96,8 @@ export class InMemoryZeroHeroRepository implements IZeroHeroRepository {
   private config: ZeroHeroConfig = {
     strategyVersion: LOCKED_ZERO_HERO_RULES.strategyVersion,
     lockedRules: LOCKED_ZERO_HERO_RULES,
-    engineEnabled: false, // Default STOPPED
-    executionMode: 'PAPER', // Default PAPER
+    engineEnabled: true,
+    executionMode: 'LIVE_MANUAL',
     orderExecutionPolicy: 'MARKET',
     maxQuoteStalenessMs: 5000,
     requireReconciledOnBoot: true,
@@ -384,8 +384,8 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
     return {
       strategyVersion: r?.strategy_version ?? LOCKED_ZERO_HERO_RULES.strategyVersion,
       lockedRules: LOCKED_ZERO_HERO_RULES,
-      engineEnabled: Boolean(r?.engine_enabled ?? false),
-      executionMode: (r?.execution_mode ?? 'PAPER') as ZeroHeroConfig['executionMode'],
+      engineEnabled: Boolean(r?.engine_enabled ?? true),
+      executionMode: (r?.execution_mode ?? 'LIVE_MANUAL') as ZeroHeroConfig['executionMode'],
       orderExecutionPolicy: (r?.order_execution_policy ?? 'MARKET') as ZeroHeroConfig['orderExecutionPolicy'],
       maxQuoteStalenessMs: Number(r?.max_quote_staleness_ms ?? 5000),
       requireReconciledOnBoot: Boolean(r?.require_reconciled_on_boot ?? true),

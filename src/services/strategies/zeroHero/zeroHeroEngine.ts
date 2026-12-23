@@ -693,7 +693,7 @@ export class ZeroHeroEngine {
   private async exitSinglePosition(
     pos: ZeroHeroPositionRecord,
     exitReason: ExitReason,
-    executionMode: 'PAPER' | 'LIVE_MANUAL' | 'LIVE_AUTO',
+    executionMode: 'LIVE_MANUAL' | 'LIVE_AUTO',
     policy: 'MARKET' | 'LIMIT_IOC' | 'LIMIT_BUFFER',
     referencePrice?: number
   ): Promise<void> {

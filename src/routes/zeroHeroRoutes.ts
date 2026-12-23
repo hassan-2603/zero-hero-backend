@@ -5,7 +5,7 @@ import type { IZeroHeroRepository } from '../services/strategies/zeroHero/zeroHe
 import type { AccountSlot, ZeroHeroIndex } from '../services/strategies/zeroHero/zeroHeroTypes.js';
 
 const updateConfigSchema = z.object({
-  executionMode: z.enum(['PAPER', 'LIVE_MANUAL', 'LIVE_AUTO']).optional(),
+  executionMode: z.enum(['LIVE_MANUAL', 'LIVE_AUTO']).optional(),
   orderExecutionPolicy: z.enum(['MARKET', 'LIMIT_IOC', 'LIMIT_BUFFER']).optional(),
   maxQuoteStalenessMs: z.number().int().min(500).max(30000).optional(),
   requireReconciledOnBoot: z.boolean().optional(),
