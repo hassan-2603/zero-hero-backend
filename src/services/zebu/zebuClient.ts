@@ -413,18 +413,30 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
   }
 
   private async postNoren<T>(endpoint: string, jData: Record<string, unknown>, jKey?: string): Promise<T> {
-    const body = `jData=${encodeURIComponent(JSON.stringify(jData))}${
-      jKey ? `&jKey=${encodeURIComponent(jKey)}` : ''
-    }`;
+    // Zebu MYNT NorenWClientTP requires raw compact JSON (not URL-encoded)
+    const compactJson = JSON.stringify(jData);
+    const rawBody = jKey ? `jData=${compactJson}&jKey=${jKey}` : `jData=${compactJson}`;
     const res = await fetch(`${this.apiBase}/${endpoint}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body,
+      body: Buffer.from(rawBody, 'utf8'),
     });
-    if (!res.ok) {
-      throw new Error(`Zebu MYNT HTTP ${res.status} on ${endpoint}`);
+    const text =
+      typeof res.text === 'function' ? await res.text() : JSON.stringify(await res.json());
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      // non-JSON error
     }
-    return (await res.json()) as T;
+    if (!res.ok) {
+      const emsg =
+        parsed && typeof parsed === 'object' && 'emsg' in parsed
+          ? String((parsed as { emsg?: string }).emsg)
+          : text.slice(0, 180);
+      throw new Error(emsg || `Zebu MYNT HTTP ${res.status} on ${endpoint}`);
+    }
+    return parsed as T;
   }
 
   async connectOAuth(params: {
