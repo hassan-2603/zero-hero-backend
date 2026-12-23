@@ -118,7 +118,7 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
     vault?: CryptoVault;
     credsRepo?: IZebuCredentialsRepository;
   }) {
-    this.apiBase = (options?.apiBase || process.env.ZEBU_API_BASE || 'https://api.zebull.in/NorenWClientTP').replace(/\/+$/, '');
+    this.apiBase = (options?.apiBase || process.env.ZEBU_API_BASE || 'https://go.mynt.in/NorenWClientTP').replace(/\/+$/, '');
     this.oauthTokenUrl =
       options?.oauthTokenUrl ||
       process.env.ZEBU_OAUTH_TOKEN_URL ||

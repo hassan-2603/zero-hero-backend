@@ -100,7 +100,7 @@ export class ZebuMarketDataFeed {
   };
 
   constructor(private readonly callbacks: ZebuMarketDataCallbacks, wsUrl?: string) {
-    this.wsUrl = wsUrl || process.env.ZEBU_WS_URL || 'wss://api.zebull.in/NorenWSTP/';
+    this.wsUrl = wsUrl || process.env.ZEBU_WS_URL || 'wss://go.mynt.in/NorenWSTP/';
   }
 
   isConnected(): boolean {
