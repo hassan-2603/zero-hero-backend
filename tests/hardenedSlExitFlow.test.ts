@@ -4,14 +4,12 @@ import {
   computeMarketableExitLimitPrice,
   ExitManager,
 } from '../src/services/strategies/zeroHero/exitManager.js';
-import { ExpiryResolver } from '../src/services/strategies/zeroHero/expiryResolver.js';
 import { ReconciliationService } from '../src/services/strategies/zeroHero/reconciliationService.js';
 import {
   computeBreakevenSlLmtPrices,
   computeInitialSlLmtPrices,
   SlOrderManager,
 } from '../src/services/strategies/zeroHero/slOrderManager.js';
-import { ZeroHeroEngine } from '../src/services/strategies/zeroHero/zeroHeroEngine.js';
 import { InMemoryZeroHeroRepository } from '../src/services/strategies/zeroHero/zeroHeroRepository.js';
 import type {
   AccountSlot,
@@ -156,7 +154,6 @@ function makeOpenPos(overrides?: Partial<ZeroHeroPositionRecord>): ZeroHeroPosit
     status: 'OPEN',
     initialSlPlaced: false,
     initialSlQty: 0,
-    strikeRole: 'OTM',
     openedAt: '2026-12-24T09:10:00Z',
     closedAt: null,
     updatedAt: '2026-12-24T09:10:00Z',
@@ -449,81 +446,5 @@ describe('Hardened SL-LMT, Breakeven Swap, Exit Flow & Reconciliation', () => {
     expect(updated.exitReason).toBe('MANUAL_BROKER_EXIT');
     expect(updated.exitPrice).toBe(68.5);
     expect(broker.placedRequests).toHaveLength(0);
-  });
-
-  it('cascades ATM-Leads-OTM within same account only, while OTM never touches ATM', async () => {
-    const repo = new InMemoryZeroHeroRepository();
-    const broker = new StatefulMockZebuBroker();
-    const resolver = new ExpiryResolver({ getUpcomingExpiries: async () => [] });
-    const engine = new ZeroHeroEngine({
-      repo,
-      expiryResolver: resolver,
-      broker,
-      rateLimitMinIntervalMs: 0,
-      pollIntervalMs: 0,
-    });
-
-    // Account 1 has ATM + OTM; Account 2 has OTM
-    broker.positions.set(1, [
-      { accountSlot: 1, contract: 'NIFTY_ATM_CE', token: 'T_ATM', netQty: 75, avgPrice: 40 },
-      { accountSlot: 1, contract: 'NIFTY_OTM_CE', token: 'T_OTM', netQty: 75, avgPrice: 20 },
-    ]);
-    broker.positions.set(2, [
-      { accountSlot: 2, contract: 'NIFTY_OTM_CE', token: 'T_OTM', netQty: 75, avgPrice: 20 },
-    ]);
-
-    const atmAcc1 = await repo.upsertPosition(
-      makeOpenPos({
-        id: 10,
-        sessionId: 10,
-        accountSlot: 1,
-        contract: 'NIFTY_ATM_CE',
-        instrumentToken: 'T_ATM',
-        avgEntryPrice: 40,
-        targetPrice: 120,
-        openQty: 75,
-        filledQty: 75,
-        requestedQty: 75,
-        strikeRole: 'ATM',
-      })
-    );
-    const otmAcc1 = await repo.upsertPosition(
-      makeOpenPos({
-        id: 11,
-        sessionId: 11,
-        accountSlot: 1,
-        contract: 'NIFTY_OTM_CE',
-        instrumentToken: 'T_OTM',
-        avgEntryPrice: 20,
-        targetPrice: 60,
-        openQty: 75,
-        filledQty: 75,
-        requestedQty: 75,
-        strikeRole: 'OTM',
-      })
-    );
-    const otmAcc2 = await repo.upsertPosition(
-      makeOpenPos({
-        id: 12,
-        sessionId: 12,
-        accountSlot: 2,
-        contract: 'NIFTY_OTM_CE',
-        instrumentToken: 'T_OTM',
-        avgEntryPrice: 20,
-        targetPrice: 60,
-        openQty: 75,
-        filledQty: 75,
-        requestedQty: 75,
-        strikeRole: 'OTM',
-      })
-    );
-
-    // ATM hits Target (120) -> cascades to OTM in Account 1 ONLY; Account 2 OTM remains OPEN
-    await engine.onOptionTick('T_ATM', 120);
-
-    const all = await repo.getAllPositions();
-    expect(all.find((p) => p.id === atmAcc1.id)?.status).toBe('CLOSED');
-    expect(all.find((p) => p.id === otmAcc1.id)?.status).toBe('CLOSED');
-    expect(all.find((p) => p.id === otmAcc2.id)?.status).toBe('OPEN');
   });
 });

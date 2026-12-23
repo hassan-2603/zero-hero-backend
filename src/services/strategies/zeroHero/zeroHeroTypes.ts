@@ -45,7 +45,6 @@ export type ExecutionPurpose =
 
 export type OrderStatus = 'PENDING' | 'OPEN' | 'PARTIAL' | 'COMPLETE' | 'REJECTED' | 'CANCELLED';
 export type BrokerOrderType = 'MKT' | 'LMT' | 'SL-LMT';
-export type StrikeRole = 'ATM' | 'OTM';
 
 /**
  * Locked MAIN Strategy Constants (VS[0] from Zero_Hero_Nifty_Sensex_2024_2026.html).
@@ -279,7 +278,6 @@ export interface ZeroHeroPositionRecord {
     | 'RECONCILIATION_REQUIRED';
   initialSlPlaced?: boolean;
   initialSlQty?: number;
-  strikeRole?: StrikeRole;
   openedAt: string | null;
   closedAt: string | null;
   updatedAt: string;

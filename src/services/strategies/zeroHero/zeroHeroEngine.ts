@@ -674,30 +674,6 @@ export class ZeroHeroEngine {
           if (session && session.state === 'POSITION_OPEN') {
             await this.transitionSession(session, 'COST_STOP_ACTIVE');
           }
-
-          // ATM-Leads-OTM cascade within the SAME account only
-          if (pos.strikeRole === 'ATM') {
-            const siblings = (await this.deps.repo.getOpenPositions()).filter(
-              (s) =>
-                s.accountSlot === pos.accountSlot &&
-                s.index === pos.index &&
-                s.id !== pos.id &&
-                s.strikeRole === 'OTM' &&
-                !s.costStopActivated &&
-                s.openQty > 0
-            );
-            for (const sib of siblings) {
-              await this.slOrderManager.executeBreakevenSwap({
-                position: sib,
-                exchange,
-                lotSize,
-                tickSize,
-                executionMode: config.executionMode,
-                broker: this.deps.broker,
-                nowIso,
-              });
-            }
-          }
         }
         continue;
       }
@@ -710,28 +686,6 @@ export class ZeroHeroEngine {
           config.orderExecutionPolicy,
           ltp
         );
-
-        // ATM-Leads-OTM cascade within the SAME account only (OTM never cascades to ATM)
-        if (pos.strikeRole === 'ATM') {
-          const siblings = (await this.deps.repo.getOpenPositions()).filter(
-            (s) =>
-              s.accountSlot === pos.accountSlot &&
-              s.index === pos.index &&
-              s.id !== pos.id &&
-              s.strikeRole === 'OTM' &&
-              s.openQty > 0
-          );
-          for (const sib of siblings) {
-            const sibLtp = this.liveOptionLtp.get(sib.instrumentToken) ?? sib.avgEntryPrice;
-            await this.exitSinglePosition(
-              sib,
-              action.exitReason,
-              config.executionMode,
-              config.orderExecutionPolicy,
-              sibLtp
-            );
-          }
-        }
       }
     }
   }
