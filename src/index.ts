@@ -15,7 +15,13 @@ import {
 import { ZeroHeroScheduler } from './services/strategies/zeroHero/zeroHeroScheduler.js';
 import type { AccountSlot } from './services/strategies/zeroHero/zeroHeroTypes.js';
 import { WsHub } from './services/ws/wsHub.js';
+import { CryptoVault } from './services/security/cryptoVault.js';
+import { ZebuAutoLoginScheduler } from './services/zebu/zebuAutoLoginScheduler.js';
 import { ZebuBrokerManager } from './services/zebu/zebuClient.js';
+import {
+  InMemoryZebuCredentialsRepository,
+  PgZebuCredentialsRepository,
+} from './services/zebu/zebuCredentialsRepository.js';
 import { ZebuMarketDataFeed } from './services/zebu/zebuMarketData.js';
 
 dotenv.config();
@@ -66,12 +72,18 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
   });
 
   const wsHub = new WsHub();
-  const broker = new ZebuBrokerManager();
   const pool = process.env.DATABASE_URL
     ? new Pool({ connectionString: process.env.DATABASE_URL })
     : null;
   const repo: IZeroHeroRepository =
     options?.repo ?? (pool ? new PgZeroHeroRepository(pool) : new InMemoryZeroHeroRepository());
+  const credsRepo = pool
+    ? new PgZebuCredentialsRepository(pool)
+    : new InMemoryZebuCredentialsRepository();
+  const vault = process.env.CREDENTIAL_ENCRYPTION_KEY
+    ? new CryptoVault(process.env.CREDENTIAL_ENCRYPTION_KEY)
+    : undefined;
+  const broker = new ZebuBrokerManager({ vault, credsRepo });
 
   const expiryResolver = new ExpiryResolver(broker);
   const engine = new ZeroHeroEngine({
@@ -156,6 +168,33 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
       marketFeed.connectWithSession(creds);
     }
   };
+
+  const autoLoginScheduler = new ZebuAutoLoginScheduler({
+    getSlotsWithSavedCredentials: () => broker.getSlotsWithSavedCredentials(),
+    autoLoginSlot: async (slot, now) => {
+      const res = await broker.autoLoginFromSavedCredentials(slot, now);
+      if (res.ok) {
+        ensureMarketFeedConnected();
+        wsHub.broadcast({ type: 'ZEBU_STATUS', payload: { accounts: broker.getAllPublicStatuses() } });
+      }
+      return { ok: res.ok, error: res.error };
+    },
+    refreshMarginsForConnected: async () => {
+      const accounts = await broker.refreshMargin();
+      wsHub.broadcast({ type: 'ZEBU_STATUS', payload: { accounts } });
+    },
+    onAudit: async (severity, message, slot) => {
+      await repo.appendAuditLog({
+        index: null,
+        expiryDate: null,
+        accountSlot: slot ?? null,
+        severity,
+        source: 'ZebuAutoLoginScheduler',
+        message,
+        payload: {},
+      });
+    },
+  });
 
   const scheduler = new ZeroHeroScheduler({
     on1430Observation: async (index, now) => {
@@ -266,12 +305,33 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
     }
   });
 
-  app.post('/api/zebu/disconnect', (req, res) => {
+  app.post('/api/zebu/disconnect', async (req, res) => {
     const slot = Number(req.body?.accountSlot) as AccountSlot;
-    const account = broker.disconnect(slot);
+    const account = await broker.disconnect(slot);
     const accounts = broker.getAllPublicStatuses();
     wsHub.broadcast({ type: 'ZEBU_STATUS', payload: { accounts } });
-    res.json({ account, accounts, message: `Account ${slot} disconnected.` });
+    res.json({ account, accounts, message: `Account ${slot} disconnected (saved credentials preserved).` });
+  });
+
+  app.delete('/api/zebu/credentials/:slot', async (req, res) => {
+    const slot = Number(req.params.slot) as AccountSlot;
+    const account = await broker.deleteSavedCredentials(slot);
+    const accounts = broker.getAllPublicStatuses();
+    wsHub.broadcast({ type: 'ZEBU_STATUS', payload: { accounts } });
+    res.json({ account, accounts, message: `Account ${slot} saved credentials deleted.` });
+  });
+
+  app.post('/api/zebu/auto-login', async (req, res) => {
+    const slot = Number(req.body?.accountSlot) as AccountSlot;
+    const result = await broker.autoLoginFromSavedCredentials(slot);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error || 'Auto-login failed.' });
+      return;
+    }
+    ensureMarketFeedConnected();
+    const accounts = broker.getAllPublicStatuses();
+    wsHub.broadcast({ type: 'ZEBU_STATUS', payload: { accounts } });
+    res.json({ account: result.status, accounts, message: `Account ${slot} auto-login succeeded.` });
   });
 
   // ---- Capital & Execution Settings Routes ----
@@ -565,18 +625,27 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
   const server = http.createServer(app);
   wsHub.attach(server);
 
-  return { app, server, engine, repo, broker, scheduler };
+  return { app, server, engine, repo, broker, scheduler, autoLoginScheduler, ensureMarketFeedConnected };
 }
 
 const isMain =
   Boolean(process.argv[1]) &&
   (process.argv[1].endsWith('index.ts') || process.argv[1].endsWith('index.js'));
 if (isMain || process.env.START_SERVER === 'true') {
-  const { server, engine, scheduler } = createAppServer();
-  void engine.initializeAndRecover().then(() => {
+  const { server, engine, broker, scheduler, autoLoginScheduler, ensureMarketFeedConnected } =
+    createAppServer();
+  void (async () => {
+    const restored = await broker.restoreUnexpiredSessionsOnBoot();
+    if (restored.length > 0) {
+      ensureMarketFeedConnected();
+    }
+    await engine.initializeAndRecover();
     scheduler.start(1000);
+    autoLoginScheduler.start(15_000);
     server.listen(PORT, () => {
-      console.log(`Zero Hero Trading Backend listening on http://localhost:${PORT}`);
+      console.log(
+        `Zero Hero Trading Backend listening on http://localhost:${PORT} (restored sessions: ${restored.length})`
+      );
     });
-  });
+  })();
 }

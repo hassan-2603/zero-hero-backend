@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { computeNext6amISTExpiryUtc, type CryptoVault } from '../security/cryptoVault.js';
 import type { IInstrumentMasterProvider, InstrumentMasterRecord } from '../strategies/zeroHero/expiryResolver.js';
 import type {
   AccountSlot,
@@ -12,6 +13,7 @@ import type {
   IBrokerExecutionAdapter,
   ZeroHeroIndex,
 } from '../strategies/zeroHero/zeroHeroTypes.js';
+import type { IZebuCredentialsRepository } from './zebuCredentialsRepository.js';
 
 export interface ZebuAccountPublicStatus {
   accountSlot: AccountSlot;
@@ -23,6 +25,12 @@ export interface ZebuAccountPublicStatus {
   enabledExchanges: string[];
   segmentStatus: string;
   availableMargin: number;
+  cash?: number;
+  payin?: number;
+  collateral?: number;
+  marginUsed?: number;
+  hasSavedCredentials?: boolean;
+  sessionExpiresAt?: string | null;
   lastVerified: string | null;
 }
 
@@ -33,10 +41,24 @@ interface ZebuAccountSession {
   clientId: string | null;
   accountId: string | null;
   sessionToken: string | null;
+  sessionExpiresAt: string | null;
   enabledExchanges: string[];
   segmentStatus: string;
   availableMargin: number;
+  cash: number;
+  payin: number;
+  collateral: number;
+  marginUsed: number;
+  hasSavedCredentials: boolean;
   lastVerified: string | null;
+}
+
+interface PersistedSessionBundle {
+  uid: string;
+  actid: string;
+  susertoken: string;
+  exarr: string[];
+  segmentStatus: string;
 }
 
 function maskId(raw: string | null): string | null {
@@ -86,14 +108,23 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
   private readonly apiBase: string;
   private readonly oauthTokenUrl: string;
   private readonly sessions = new Map<AccountSlot, ZebuAccountSession>();
+  private readonly vault?: CryptoVault;
+  private readonly credsRepo?: IZebuCredentialsRepository;
   private instrumentMasterCache: InstrumentMasterRecord[] = [];
 
-  constructor(options?: { apiBase?: string; oauthTokenUrl?: string }) {
+  constructor(options?: {
+    apiBase?: string;
+    oauthTokenUrl?: string;
+    vault?: CryptoVault;
+    credsRepo?: IZebuCredentialsRepository;
+  }) {
     this.apiBase = (options?.apiBase || process.env.ZEBU_API_BASE || 'https://api.zebull.in/NorenWClientTP').replace(/\/+$/, '');
     this.oauthTokenUrl =
       options?.oauthTokenUrl ||
       process.env.ZEBU_OAUTH_TOKEN_URL ||
       'https://go.mynt.in/NorenWClientTP/GenAcsTok';
+    this.vault = options?.vault;
+    this.credsRepo = options?.credsRepo;
 
     for (const slot of [1, 2, 3, 4] as const) {
       this.sessions.set(slot, {
@@ -103,9 +134,15 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
         clientId: null,
         accountId: null,
         sessionToken: null,
+        sessionExpiresAt: null,
         enabledExchanges: [],
         segmentStatus: 'Not Verified',
         availableMargin: 0,
+        cash: 0,
+        payin: 0,
+        collateral: 0,
+        marginUsed: 0,
+        hasSavedCredentials: false,
         lastVerified: null,
       });
     }
@@ -122,6 +159,12 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
       enabledExchanges: [...s.enabledExchanges],
       segmentStatus: s.segmentStatus,
       availableMargin: s.availableMargin,
+      cash: s.cash,
+      payin: s.payin,
+      collateral: s.collateral,
+      marginUsed: s.marginUsed,
+      hasSavedCredentials: s.hasSavedCredentials,
+      sessionExpiresAt: s.sessionExpiresAt,
       lastVerified: s.lastVerified,
     };
   }
@@ -222,17 +265,151 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
     return this.toPublicStatus(s);
   }
 
-  disconnect(slot: AccountSlot): ZebuAccountPublicStatus {
+  async disconnect(slot: AccountSlot): Promise<ZebuAccountPublicStatus> {
     const s = this.sessions.get(slot)!;
     s.connected = false;
-    s.clientId = null;
-    s.accountId = null;
     s.sessionToken = null;
+    s.sessionExpiresAt = null;
     s.enabledExchanges = [];
     s.segmentStatus = 'Disconnected';
     s.availableMargin = 0;
+    s.cash = 0;
+    s.payin = 0;
+    s.collateral = 0;
+    s.marginUsed = 0;
     s.lastVerified = null;
+    // Clear ONLY active session token & expiry — keep encrypted saved credentials intact!
+    if (this.credsRepo) {
+      await this.credsRepo.clearSessionOnly(slot);
+    }
     return this.toPublicStatus(s);
+  }
+
+  async deleteSavedCredentials(slot: AccountSlot): Promise<ZebuAccountPublicStatus> {
+    const s = this.sessions.get(slot)!;
+    s.hasSavedCredentials = false;
+    s.clientId = null;
+    s.accountId = null;
+    await this.disconnect(slot);
+    if (this.credsRepo) {
+      await this.credsRepo.deleteCredentials(slot);
+    }
+    return this.toPublicStatus(s);
+  }
+
+  async getSlotsWithSavedCredentials(): Promise<AccountSlot[]> {
+    if (!this.credsRepo) return [];
+    const all = await this.credsRepo.getAll();
+    return all
+      .filter(
+        (r) =>
+          Boolean(r.clientId) &&
+          Boolean(r.encryptedPassword) &&
+          Boolean(r.encryptedApiKey) &&
+          Boolean(r.encryptedTotpSecret)
+      )
+      .map((r) => r.accountSlot);
+  }
+
+  /**
+   * Restart Recovery: restores any unexpired (now_utc < session_expires_at) encrypted
+   * session bundle from PostgreSQL without re-calling QuickAuth, then refreshes /Limits.
+   */
+  async restoreUnexpiredSessionsOnBoot(now: Date = new Date()): Promise<AccountSlot[]> {
+    if (!this.credsRepo || !this.vault) return [];
+    const rows = await this.credsRepo.getAll();
+    const restored: AccountSlot[] = [];
+
+    for (const row of rows) {
+      const s = this.sessions.get(row.accountSlot)!;
+      s.hasSavedCredentials = Boolean(
+        row.encryptedPassword && row.encryptedApiKey && row.encryptedTotpSecret
+      );
+      if (row.clientId) s.clientId = row.clientId;
+
+      if (!row.encryptedSessionBundle || !row.sessionExpiresAt) continue;
+      const expDate = new Date(row.sessionExpiresAt);
+      if (Number.isNaN(expDate.getTime()) || now.getTime() >= expDate.getTime()) {
+        // Expired at 06:00 AM IST — clear stale session token while preserving encrypted credentials
+        await this.credsRepo.clearSessionOnly(row.accountSlot);
+        continue;
+      }
+
+      try {
+        const bundle = JSON.parse(
+          this.vault.decrypt(row.encryptedSessionBundle)
+        ) as PersistedSessionBundle;
+        s.connected = true;
+        s.clientId = bundle.uid;
+        s.accountId = bundle.actid;
+        s.sessionToken = bundle.susertoken;
+        s.sessionExpiresAt = row.sessionExpiresAt;
+        s.enabledExchanges = Array.isArray(bundle.exarr) ? bundle.exarr : ['NFO', 'BFO'];
+        s.segmentStatus = bundle.segmentStatus || 'Restored Session';
+        s.availableMargin = row.availableMargin;
+        s.cash = row.cash;
+        s.payin = row.payin;
+        s.collateral = row.collateral;
+        s.marginUsed = row.marginUsed;
+        s.lastVerified = row.lastVerifiedAt;
+        restored.push(row.accountSlot);
+      } catch {
+        await this.credsRepo.clearSessionOnly(row.accountSlot);
+      }
+    }
+
+    for (const slot of restored) {
+      await this.refreshMargin(slot);
+    }
+
+    return restored;
+  }
+
+  /**
+   * Automated QuickAuth login using encrypted saved credentials from PostgreSQL.
+   */
+  async autoLoginFromSavedCredentials(
+    slot: AccountSlot,
+    now: Date = new Date()
+  ): Promise<{ ok: boolean; status?: ZebuAccountPublicStatus; error?: string }> {
+    if (!this.credsRepo || !this.vault) {
+      return { ok: false, error: 'Encrypted credentials repository or vault not configured.' };
+    }
+    const row = await this.credsRepo.get(slot);
+    if (
+      !row ||
+      !row.clientId ||
+      !row.encryptedPassword ||
+      !row.encryptedApiKey ||
+      !row.encryptedTotpSecret
+    ) {
+      return { ok: false, error: `Account ${slot} has no saved encrypted credentials.` };
+    }
+
+    try {
+      const password = this.vault.decrypt(row.encryptedPassword);
+      const apiKey = this.vault.decrypt(row.encryptedApiKey);
+      const totpSecret = this.vault.decrypt(row.encryptedTotpSecret);
+
+      const status = await this.connectLegacy(
+        {
+          accountSlot: slot,
+          clientId: row.clientId,
+          password,
+          apiKey,
+          vendorCode: row.vendorCode || `${row.clientId}_U`,
+          totpMode: 'SECRET',
+          totpSecret,
+          imei: row.imei,
+        },
+        now
+      );
+      return { ok: true, status };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'QuickAuth auto-login failed';
+      await this.credsRepo.recordLoginError(slot, msg);
+      return { ok: false, error: msg };
+    }
   }
 
   private async postNoren<T>(endpoint: string, jData: Record<string, unknown>, jKey?: string): Promise<T> {
@@ -302,21 +479,45 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
     return this.toPublicStatus(s);
   }
 
-  async connectLegacy(params: {
-    accountSlot: AccountSlot;
-    clientId: string;
-    password: string;
-    apiKey: string;
-    vendorCode: string;
-    totpMode: 'SECRET' | 'OTP';
-    totpSecret?: string;
-    totpCode?: string;
-  }): Promise<ZebuAccountPublicStatus> {
+  async connectLegacy(
+    params: {
+      accountSlot: AccountSlot;
+      clientId: string;
+      password: string;
+      apiKey: string;
+      vendorCode: string;
+      totpMode: 'SECRET' | 'OTP';
+      totpSecret?: string;
+      totpCode?: string;
+      imei?: string;
+    },
+    now: Date = new Date()
+  ): Promise<ZebuAccountPublicStatus> {
     const uid = params.clientId.toUpperCase();
+    const imei = params.imei || 'zero-hero-terminal';
     const factor2 =
       params.totpMode === 'SECRET'
         ? generateTotpFromBase32(params.totpSecret || '')
         : (params.totpCode || '').trim();
+
+    // Persist encrypted credentials before/on login when TOTP secret is provided
+    if (
+      this.credsRepo &&
+      this.vault &&
+      params.totpMode === 'SECRET' &&
+      params.totpSecret?.trim()
+    ) {
+      await this.credsRepo.saveCredentials({
+        accountSlot: params.accountSlot,
+        clientId: uid,
+        vendorCode: params.vendorCode,
+        imei,
+        encryptedPassword: this.vault.encrypt(params.password),
+        encryptedApiKey: this.vault.encrypt(params.apiKey),
+        encryptedTotpSecret: this.vault.encrypt(params.totpSecret.trim()),
+      });
+      this.sessions.get(params.accountSlot)!.hasSavedCredentials = true;
+    }
 
     const jData = {
       apkversion: '1.0.0',
@@ -325,7 +526,7 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
       factor2,
       vc: params.vendorCode,
       appkey: sha256Hex(`${uid}|${params.apiKey}`),
-      imei: 'zero-hero-terminal',
+      imei,
       source: 'API',
     };
 
@@ -341,14 +542,37 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
       throw new Error(data.emsg || 'Zebu MYNT QuickAuth authentication failed.');
     }
 
+    const expiresAtIso = computeNext6amISTExpiryUtc(now).toISOString();
+    const verifiedIso = now.toISOString();
+    const exarr = Array.isArray(data.exarr) ? data.exarr : ['NFO', 'BFO'];
+    const actid = data.actid || uid;
+
     const s = this.sessions.get(params.accountSlot)!;
     s.connected = true;
     s.clientId = uid;
-    s.accountId = data.actid || uid;
+    s.accountId = actid;
     s.sessionToken = data.susertoken;
-    s.enabledExchanges = Array.isArray(data.exarr) ? data.exarr : ['NFO', 'BFO'];
+    s.sessionExpiresAt = expiresAtIso;
+    s.enabledExchanges = exarr;
     s.segmentStatus = 'Verified (QuickAuth)';
-    s.lastVerified = new Date().toISOString();
+    s.lastVerified = verifiedIso;
+
+    if (this.credsRepo && this.vault) {
+      const bundle: PersistedSessionBundle = {
+        uid,
+        actid,
+        susertoken: data.susertoken,
+        exarr,
+        segmentStatus: s.segmentStatus,
+      };
+      await this.credsRepo.saveSession({
+        accountSlot: params.accountSlot,
+        clientId: uid,
+        encryptedSessionBundle: this.vault.encrypt(JSON.stringify(bundle)),
+        sessionExpiresAt: expiresAtIso,
+        lastVerifiedAt: verifiedIso,
+      });
+    }
 
     await this.refreshMargin(params.accountSlot);
     return this.toPublicStatus(s);
@@ -359,19 +583,47 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
     for (const sId of targets) {
       const s = this.sessions.get(sId)!;
       if (!s.connected || !s.sessionToken || !s.clientId) continue;
+      // Enforce 06:00 AM IST session expiration cleanly
+      if (s.sessionExpiresAt && Date.now() >= new Date(s.sessionExpiresAt).getTime()) {
+        await this.disconnect(sId);
+        continue;
+      }
       try {
         const res = await this.postNoren<{
           stat?: string;
           cash?: string;
+          payin?: string;
           collateral?: string;
           marginused?: string;
         }>('Limits', { uid: s.clientId, actid: s.accountId || s.clientId }, s.sessionToken);
         if (res.stat === 'Ok') {
           const cash = Number(res.cash ?? 0);
+          const payin = Number(res.payin ?? 0);
           const collateral = Number(res.collateral ?? 0);
-          const used = Number(res.marginused ?? 0);
-          s.availableMargin = Math.max(0, Number((cash + collateral - used).toFixed(2)));
-          s.lastVerified = new Date().toISOString();
+          const marginUsed = Number(res.marginused ?? 0);
+          const availableMargin = Math.max(
+            0,
+            Number((cash + payin + collateral - marginUsed).toFixed(2))
+          );
+          const verifiedIso = new Date().toISOString();
+          s.cash = cash;
+          s.payin = payin;
+          s.collateral = collateral;
+          s.marginUsed = marginUsed;
+          s.availableMargin = availableMargin;
+          s.lastVerified = verifiedIso;
+
+          if (this.credsRepo) {
+            await this.credsRepo.saveMargins({
+              accountSlot: sId,
+              availableMargin,
+              cash,
+              payin,
+              collateral,
+              marginUsed,
+              lastVerifiedAt: verifiedIso,
+            });
+          }
         }
       } catch {
         // Keep last verified margin if limits endpoint temporarily errors
