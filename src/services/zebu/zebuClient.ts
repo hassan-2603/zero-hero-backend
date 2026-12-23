@@ -130,6 +130,92 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
     return ([1, 2, 3, 4] as const).map((slot) => this.toPublicStatus(this.sessions.get(slot)!));
   }
 
+  /**
+   * Returns server-side session credentials for the first connected Zebu account
+   * to power the autonomous NorenWSTP WebSocket feed (never exposed over HTTP).
+   */
+  getPrimaryActiveCredentials(): { uid: string; actid: string; susertoken: string } | null {
+    for (const slot of [1, 2, 3, 4] as const) {
+      const s = this.sessions.get(slot)!;
+      if (s.connected && s.clientId && s.sessionToken) {
+        return {
+          uid: s.clientId,
+          actid: s.accountId || s.clientId,
+          susertoken: s.sessionToken,
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Queries Zebu MYNT GetOptionChain + GetQuotes for autonomous 14:30 IST observation.
+   */
+  async fetchOptionChainQuotes(params: {
+    index: ZeroHeroIndex;
+    expiryDate: string;
+    spotPrice: number;
+  }): Promise<Array<import('../strategies/zeroHero/zeroHeroTypes.js').OptionContractQuote>> {
+    const creds = this.getPrimaryActiveCredentials();
+    if (!creds || params.spotPrice <= 0) return [];
+    const exchange: 'NFO' | 'BFO' = params.index === 'SENSEX' ? 'BFO' : 'NFO';
+    const searchText = params.index === 'SENSEX' ? 'SENSEX' : 'NIFTY';
+
+    try {
+      const search = await this.postNoren<{
+        stat?: string;
+        values?: Array<{ tsym?: string; token?: string; ls?: string; ti?: string; optt?: string }>;
+      }>('SearchScrip', { uid: creds.uid, stext: searchText, exch: exchange }, creds.susertoken);
+
+      const firstOpt = search.values?.find((v) => v.optt === 'CE' || v.optt === 'PE');
+      if (!firstOpt?.tsym) return [];
+
+      const chain = await this.postNoren<{
+        stat?: string;
+        values?: Array<{
+          tsym?: string;
+          token?: string;
+          strprc?: string;
+          optt?: string;
+          ls?: string;
+          ti?: string;
+          lp?: string;
+        }>;
+      }>(
+        'GetOptionChain',
+        {
+          uid: creds.uid,
+          tsym: firstOpt.tsym,
+          exch: exchange,
+          strprc: String(Math.round(params.spotPrice)),
+          cnt: '15',
+        },
+        creds.susertoken
+      );
+
+      if (chain.stat !== 'Ok' || !Array.isArray(chain.values)) return [];
+      const nowMs = Date.now();
+      return chain.values
+        .filter((v) => (v.optt === 'CE' || v.optt === 'PE') && v.tsym && v.token && Number(v.lp) > 0)
+        .map((v) => ({
+          index: params.index,
+          expiryDate: params.expiryDate,
+          exchange,
+          contract: v.tsym!,
+          token: v.token!,
+          strike: Number(v.strprc ?? 0),
+          side: v.optt as 'CE' | 'PE',
+          ltp: Number(v.lp),
+          lotSize: Number(v.ls ?? (params.index === 'SENSEX' ? 20 : 75)),
+          tickSize: Number(v.ti ?? 0.05),
+          timestampMs: nowMs,
+          source: 'ZEBU_NOREN_LIVE',
+        }));
+    } catch {
+      return [];
+    }
+  }
+
   toggleExecution(slot: AccountSlot, enabled: boolean): ZebuAccountPublicStatus {
     const s = this.sessions.get(slot)!;
     s.executionEnabled = enabled;

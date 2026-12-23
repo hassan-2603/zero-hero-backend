@@ -16,6 +16,7 @@ import { ZeroHeroScheduler } from './services/strategies/zeroHero/zeroHeroSchedu
 import type { AccountSlot } from './services/strategies/zeroHero/zeroHeroTypes.js';
 import { WsHub } from './services/ws/wsHub.js';
 import { ZebuBrokerManager } from './services/zebu/zebuClient.js';
+import { ZebuMarketDataFeed } from './services/zebu/zebuMarketData.js';
 
 dotenv.config();
 
@@ -80,17 +81,123 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
     onBroadcast: (event) => wsHub.broadcast(event),
   });
 
+  const liveOptionLtpMap = new Map<string, number>();
+
+  const marketFeed = new ZebuMarketDataFeed({
+    onSpotTick: (spot) => {
+      const both = marketFeed.getSpotTelemetry();
+      wsHub.broadcast({
+        type: 'MARKET_TICK',
+        payload: {
+          ...both.NIFTY,
+          nifty: both.NIFTY,
+          sensex: both.SENSEX,
+          updatedIndex: spot.index,
+        },
+      });
+    },
+    onSpotCandle: (index, candle) => {
+      wsHub.broadcast({
+        type: 'CANDLE_UPDATE',
+        payload: { ...candle, index },
+      });
+    },
+    onOptionTick: (meta, ltp, nowIso) => {
+      liveOptionLtpMap.set(meta.token, ltp);
+      // Autonomous server-side risk evaluation (SL / 2x Breakeven / 3x Target) — runs with browser closed!
+      void engine.onOptionTick(meta.token, ltp, nowIso);
+      // Broadcast live option LTP & unrealized MTM to any connected dashboard
+      void repo.getOpenPositions().then((openPos) => {
+        if (openPos.length === 0) return;
+        const enriched = openPos.map((p) => {
+          const curLtp = liveOptionLtpMap.get(p.instrumentToken) ?? p.avgEntryPrice;
+          const unrealizedPnl = Number(((curLtp - p.avgEntryPrice) * p.openQty).toFixed(2));
+          return {
+            id: String(p.id),
+            accountSlot: p.accountSlot,
+            contract: p.contract,
+            strike: String(p.strike),
+            side: 'BUY' as const,
+            lots: 1,
+            qty: p.openQty,
+            avgEntry: p.avgEntryPrice,
+            liveLtp: curLtp,
+            unrealizedPnl,
+            activeRiskLabel: p.costStopActivated ? 'COST STOP ACTIVE' : 'INITIAL SL (50%)',
+            activeSlDisplay: `SL ₹${p.activeSlPrice} | TGT ₹${p.targetPrice}`,
+          };
+        });
+        const totalMtm = enriched.reduce((s, p) => s + p.unrealizedPnl, 0);
+        wsHub.broadcast({ type: 'POSITIONS_UPDATE', payload: enriched });
+        wsHub.broadcast({ type: 'PNL_UPDATE', payload: { unrealizedMtmPnl: totalMtm } });
+      });
+    },
+    onOptionCandleComplete: (candle) => {
+      // Autonomous server-side 1m option candle entry evaluation — runs with browser closed!
+      void engine.onCompletedOptionCandle(candle, Date.now());
+      wsHub.broadcast({ type: 'CANDLE_UPDATE', payload: candle });
+    },
+    onFeedStatusChange: (connected, reason) => {
+      void repo.appendAuditLog({
+        index: null,
+        expiryDate: null,
+        accountSlot: null,
+        severity: connected ? 'SUCCESS' : 'WARN',
+        source: 'ZebuMarketDataFeed',
+        message: reason,
+        payload: { connected },
+      });
+    },
+  });
+
+  const ensureMarketFeedConnected = () => {
+    const creds = broker.getPrimaryActiveCredentials();
+    if (creds && !marketFeed.isConnected()) {
+      marketFeed.connectWithSession(creds);
+    }
+  };
+
   const scheduler = new ZeroHeroScheduler({
-    on1430Observation: async (index) => {
+    on1430Observation: async (index, now) => {
+      const spots = marketFeed.getSpotTelemetry();
+      const spotPrice = spots[index].ltp;
+      const liveSnap = engine.getLiveStatusSnapshot();
+      const expiryDate = liveSnap[index].expiryDate;
       await repo.appendAuditLog({
         index,
-        expiryDate: null,
+        expiryDate,
         accountSlot: null,
         severity: 'INFO',
         source: 'ZeroHeroScheduler',
-        message: `14:30 IST observation window reached for ${index}.`,
-        payload: {},
+        message: `14:30 IST autonomous observation triggered for ${index} (spot ₹${spotPrice}).`,
+        payload: { spotPrice },
       });
+      if (expiryDate && spotPrice > 0) {
+        const chainQuotes = await broker.fetchOptionChainQuotes({ index, expiryDate, spotPrice });
+        const captured = await engine.capture1430References({
+          index,
+          underlyingSpot: spotPrice,
+          chainQuotes,
+          observedAt: now,
+        });
+        if (captured.ok && captured.record) {
+          const exch: 'NFO' | 'BFO' = index === 'SENSEX' ? 'BFO' : 'NFO';
+          marketFeed.subscribeOption({
+            index,
+            exchange: exch,
+            token: captured.record.ceToken,
+            contract: captured.record.ceContract,
+            side: 'CE',
+          });
+          marketFeed.subscribeOption({
+            index,
+            exchange: exch,
+            token: captured.record.peToken,
+            contract: captured.record.peContract,
+            side: 'PE',
+          });
+        }
+      }
     },
     on1505EntryDeadline: async (index) => {
       await engine.markNoTradeAtDeadline(index);
@@ -138,6 +245,7 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
   app.post('/api/zebu/oauth/connect', async (req, res) => {
     try {
       const account = await broker.connectOAuth(req.body);
+      ensureMarketFeedConnected();
       const accounts = broker.getAllPublicStatuses();
       wsHub.broadcast({ type: 'ZEBU_STATUS', payload: { accounts } });
       res.json({ account, accounts, message: `Account ${account.accountSlot} connected via OAuth 2.0.` });
@@ -149,6 +257,7 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
   app.post('/api/zebu/connect', async (req, res) => {
     try {
       const account = await broker.connectLegacy(req.body);
+      ensureMarketFeedConnected();
       const accounts = broker.getAllPublicStatuses();
       wsHub.broadcast({ type: 'ZEBU_STATUS', payload: { accounts } });
       res.json({ account, accounts, message: `Account ${account.accountSlot} connected via QuickAuth.` });
@@ -252,25 +361,39 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
       .filter((p) => p.status === 'CLOSED')
       .reduce((sum, p) => sum + p.realizedPnl, 0);
 
+    const spots = marketFeed.getSpotTelemetry();
+    const mappedPositions = openPositions.map((p) => {
+      const liveLtp = liveOptionLtpMap.get(p.instrumentToken) ?? p.avgEntryPrice;
+      const unrealizedPnl = Number(((liveLtp - p.avgEntryPrice) * p.openQty).toFixed(2));
+      return {
+        id: String(p.id),
+        accountSlot: p.accountSlot,
+        contract: p.contract,
+        strike: String(p.strike),
+        side: 'BUY' as const,
+        lots: 1,
+        qty: p.openQty,
+        avgEntry: p.avgEntryPrice,
+        liveLtp,
+        unrealizedPnl,
+        activeRiskLabel: p.costStopActivated ? 'COST STOP ACTIVE' : 'INITIAL SL (50%)',
+        activeSlDisplay: `SL ₹${p.activeSlPrice} | TGT ₹${p.targetPrice}`,
+      };
+    });
+    const unrealizedMtmPnl = mappedPositions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
+
     res.json({
       market: {
-        symbol: 'NIFTY 50',
-        ltp: 0,
-        change: 0,
-        changePct: 0,
-        open: 0,
-        high: 0,
-        low: 0,
-        prevClose: 0,
-        timestamp: new Date().toISOString(),
-        feedLive: false,
+        ...spots.NIFTY,
+        nifty: spots.NIFTY,
+        sensex: spots.SENSEX,
       },
       strategy: {
         statusLabel: `${live.NIFTY.state} | ${live.SENSEX.state}`,
         entriesEnabled: cfg.engineEnabled,
         tradingMode: cfg.executionMode === 'LIVE_AUTO' ? 'LIVE_AUTO' : 'LIVE_MANUAL',
         realizedDailyPnl,
-        unrealizedMtmPnl: 0,
+        unrealizedMtmPnl,
         referenceMetrics: [
           {
             id: 'nifty-status',
@@ -303,21 +426,8 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
         ],
         pendingManualSignal: null,
       },
-      positions: openPositions.map((p) => ({
-        id: String(p.id),
-        accountSlot: p.accountSlot,
-        contract: p.contract,
-        strike: String(p.strike),
-        side: 'BUY',
-        lots: 1,
-        qty: p.openQty,
-        avgEntry: p.avgEntryPrice,
-        liveLtp: p.avgEntryPrice,
-        unrealizedPnl: 0,
-        activeRiskLabel: p.costStopActivated ? 'COST STOP ACTIVE' : 'INITIAL SL (50%)',
-        activeSlDisplay: `SL ₹${p.activeSlPrice} | TGT ₹${p.targetPrice}`,
-      })),
-      candles: [],
+      positions: mappedPositions,
+      candles: marketFeed.getSpotCandles('NIFTY'),
       priceLines: [],
       markers: [],
       logs: audit.map((a) => ({
