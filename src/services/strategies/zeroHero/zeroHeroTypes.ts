@@ -29,10 +29,13 @@ export type ExitReason =
   | 'TARGET'
   | 'TIME_EXIT_15_15'
   | 'EMERGENCY_EXIT'
-  | 'MANUAL_EXIT';
+  | 'MANUAL_EXIT'
+  | 'MANUAL_BROKER_EXIT';
 
 export type ExecutionPurpose =
   | 'ENTRY'
+  | 'INITIAL_SL'
+  | 'BREAKEVEN_SL'
   | 'SL_EXIT'
   | 'COST_STOP_EXIT'
   | 'TARGET_EXIT'
@@ -40,7 +43,9 @@ export type ExecutionPurpose =
   | 'EMERGENCY_EXIT'
   | 'MANUAL_EXIT';
 
-export type OrderStatus = 'PENDING' | 'OPEN' | 'COMPLETE' | 'REJECTED' | 'CANCELLED';
+export type OrderStatus = 'PENDING' | 'OPEN' | 'PARTIAL' | 'COMPLETE' | 'REJECTED' | 'CANCELLED';
+export type BrokerOrderType = 'MKT' | 'LMT' | 'SL-LMT';
+export type StrikeRole = 'ATM' | 'OTM';
 
 /**
  * Locked MAIN Strategy Constants (VS[0] from Zero_Hero_Nifty_Sensex_2024_2026.html).
@@ -267,10 +272,14 @@ export interface ZeroHeroPositionRecord {
     | 'ENTRY_PENDING'
     | 'OPEN'
     | 'COST_STOP_ACTIVE'
+    | 'CLOSING'
     | 'EXIT_PENDING'
     | 'CLOSED'
     | 'REJECTED'
     | 'RECONCILIATION_REQUIRED';
+  initialSlPlaced?: boolean;
+  initialSlQty?: number;
+  strikeRole?: StrikeRole;
   openedAt: string | null;
   closedAt: string | null;
   updatedAt: string;
@@ -375,6 +384,9 @@ export interface BrokerOrderRequest {
   side: 'BUY' | 'SELL';
   quantity: number;
   policy: OrderExecutionPolicy;
+  orderType?: BrokerOrderType;
+  limitPrice?: number;
+  triggerPrice?: number;
   referencePrice?: number;
 }
 
@@ -393,6 +405,8 @@ export interface BrokerPositionSnapshot {
   token: string;
   netQty: number;
   avgPrice: number;
+  dayBuyAvgPrice?: number;
+  daySellAvgPrice?: number;
 }
 
 export interface BrokerOpenOrderSnapshot {
@@ -401,11 +415,24 @@ export interface BrokerOpenOrderSnapshot {
   clientIntentId?: string;
   contract: string;
   side: 'BUY' | 'SELL';
+  orderType?: BrokerOrderType;
+  limitPrice?: number | null;
+  triggerPrice?: number | null;
   requestedQty: number;
   filledQty: number;
   avgFillPrice: number | null;
   status: OrderStatus;
   rejectionReason?: string | null;
+}
+
+export interface BrokerTradeSnapshot {
+  accountSlot: AccountSlot;
+  brokerOrderId: string;
+  contract: string;
+  side: 'BUY' | 'SELL';
+  quantity: number;
+  price: number;
+  timestamp?: string;
 }
 
 export interface IBrokerExecutionAdapter {
@@ -415,6 +442,7 @@ export interface IBrokerExecutionAdapter {
   getOrderStatus(accountSlot: AccountSlot, brokerOrderId: string): Promise<BrokerOpenOrderSnapshot | null>;
   getOpenPositions(accountSlot: AccountSlot): Promise<BrokerPositionSnapshot[]>;
   getOpenOrders(accountSlot: AccountSlot): Promise<BrokerOpenOrderSnapshot[]>;
+  getTradeBook?(accountSlot: AccountSlot): Promise<BrokerTradeSnapshot[]>;
 }
 
 export type ZeroHeroWsEventType =

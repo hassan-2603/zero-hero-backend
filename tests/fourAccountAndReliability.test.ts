@@ -119,6 +119,16 @@ describe('Zero Hero — Four-Account Parallel Execution, Sizing & Reliability', 
           rejectionReason: 'RMS: Margin shortfall on Account 2',
         };
       }
+      if (req.orderType === 'SL-LMT') {
+        return {
+          accepted: true,
+          brokerOrderId: `SL-${req.accountSlot}`,
+          status: 'PENDING',
+          filledQty: 0,
+          avgFillPrice: null,
+          rejectionReason: null,
+        };
+      }
       if (req.side === 'BUY') {
         broker.openPositionsBySlot.set(req.accountSlot, [
           {
@@ -232,7 +242,11 @@ describe('Zero Hero — Four-Account Parallel Execution, Sizing & Reliability', 
     await engine.onCompletedOptionCandle(peCandle, nowMs);
 
     // Only Acc 1 & Acc 2 should have received BUY orders (Acc 3 disconnected, Acc 4 paused)
-    expect(broker.placedOrders.map((o) => o.accountSlot).sort()).toEqual([1, 2]);
+    expect(
+      broker.placedOrders.filter((o) => o.side === 'BUY').map((o) => o.accountSlot).sort()
+    ).toEqual([1, 2]);
+    // Acc 1 also immediately placed its one-time initial exchange SL-LMT (-50%)
+    expect(broker.placedOrders.filter((o) => o.orderType === 'SL-LMT')).toHaveLength(1);
 
     // Acc 1 should be OPEN even though Acc 2 was REJECTED; SENSEX remains independent
     const open = await repo.getOpenPositions();
@@ -289,8 +303,23 @@ describe('Zero Hero — Four-Account Parallel Execution, Sizing & Reliability', 
     const repo = new InMemoryZeroHeroRepository();
     await repo.updateConfig({ engineEnabled: true, executionMode: 'LIVE_AUTO' });
     const broker = new MockFourAccountBroker();
+    broker.openPositionsBySlot.set(1, [
+      {
+        accountSlot: 1,
+        contract: 'NIFTY24DEC24500CE',
+        token: 'N_CE',
+        netQty: 75,
+        avgPrice: 40,
+      },
+    ]);
     const resolver = new ExpiryResolver({ getUpcomingExpiries: async () => [] });
-    const engine = new ZeroHeroEngine({ repo, expiryResolver: resolver, broker });
+    const engine = new ZeroHeroEngine({
+      repo,
+      expiryResolver: resolver,
+      broker,
+      rateLimitMinIntervalMs: 0,
+      pollIntervalMs: 0,
+    });
 
     await repo.upsertPosition({
       sessionId: 99,

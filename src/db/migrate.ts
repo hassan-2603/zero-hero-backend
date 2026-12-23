@@ -9,24 +9,26 @@ dotenv.config();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = path.resolve(__dirname, '../../migrations');
 
+const UP_FILES = ['001_zero_hero_schema.sql', '002_hardened_sl_exit_fields.sql'];
+const DOWN_FILES = ['002_hardened_sl_exit_fields.down.sql', '001_zero_hero_schema.down.sql'];
+
 export async function runMigrations(
   pool: Pool,
   direction: 'up' | 'down' = 'up'
 ): Promise<string[]> {
   const executed: string[] = [];
-  const fileName =
-    direction === 'up'
-      ? '001_zero_hero_schema.sql'
-      : '001_zero_hero_schema.down.sql';
-  const sqlPath = path.join(MIGRATIONS_DIR, fileName);
-  const sql = fs.readFileSync(sqlPath, 'utf8');
+  const files = direction === 'up' ? UP_FILES : DOWN_FILES;
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    await client.query(sql);
+    for (const fileName of files) {
+      const sqlPath = path.join(MIGRATIONS_DIR, fileName);
+      const sql = fs.readFileSync(sqlPath, 'utf8');
+      await client.query(sql);
+      executed.push(fileName);
+    }
     await client.query('COMMIT');
-    executed.push(fileName);
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;

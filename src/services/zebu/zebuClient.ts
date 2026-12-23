@@ -6,7 +6,9 @@ import type {
   BrokerOpenOrderSnapshot,
   BrokerOrderRequest,
   BrokerOrderResponse,
+  BrokerOrderType,
   BrokerPositionSnapshot,
+  BrokerTradeSnapshot,
   IBrokerExecutionAdapter,
   ZeroHeroIndex,
 } from '../strategies/zeroHero/zeroHeroTypes.js';
@@ -320,31 +322,37 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
       };
     }
 
-    const prctyp = req.policy === 'MARKET' ? 'MKT' : 'LMT';
-    const ret = req.policy === 'LIMIT_IOC' ? 'IOC' : 'DAY';
-    const prc = req.policy === 'MARKET' ? '0' : String(req.referencePrice ?? 0);
+    const prctyp: BrokerOrderType =
+      req.orderType ?? (req.policy === 'MARKET' ? 'MKT' : 'LMT');
+    const ret =
+      prctyp === 'SL-LMT' ? 'DAY' : req.policy === 'LIMIT_IOC' ? 'IOC' : 'DAY';
+    const prc =
+      prctyp === 'MKT'
+        ? '0'
+        : String(req.limitPrice ?? req.referencePrice ?? 0);
+
+    const jData: Record<string, unknown> = {
+      uid: s.clientId,
+      actid: s.accountId || s.clientId,
+      exch: req.exchange,
+      tsym: req.contract,
+      qty: String(req.quantity),
+      prc,
+      prd: 'M', // NRML / Normal F&O
+      trantype: req.side === 'BUY' ? 'B' : 'S',
+      prctyp,
+      ret,
+      remarks: req.clientIntentId.slice(0, 64),
+    };
+    if (prctyp === 'SL-LMT' && req.triggerPrice !== undefined) {
+      jData.trgprc = String(req.triggerPrice);
+    }
 
     const data = await this.postNoren<{
       stat?: string;
       norenordno?: string;
       emsg?: string;
-    }>(
-      'PlaceOrder',
-      {
-        uid: s.clientId,
-        actid: s.accountId || s.clientId,
-        exch: req.exchange,
-        tsym: req.contract,
-        qty: String(req.quantity),
-        prc,
-        prd: 'M', // NRML / Normal F&O
-        trantype: req.side === 'BUY' ? 'B' : 'S',
-        prctyp,
-        ret,
-        remarks: req.clientIntentId.slice(0, 64),
-      },
-      s.sessionToken
-    );
+    }>('PlaceOrder', jData, s.sessionToken);
 
     if (data.stat !== 'Ok' || !data.norenordno) {
       return {
@@ -433,19 +441,26 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
     const s = this.sessions.get(accountSlot)!;
     if (!s.connected || !s.sessionToken || !s.clientId) return [];
     const rows = await this.postNoren<
-      Array<{ tsym?: string; token?: string; netqty?: string; netavgprc?: string }>
+      Array<{
+        tsym?: string;
+        token?: string;
+        netqty?: string;
+        netavgprc?: string;
+        daybuyavgprc?: string;
+        daysellavgprc?: string;
+      }>
     >('PositionBook', { uid: s.clientId, actid: s.accountId || s.clientId }, s.sessionToken);
 
     if (!Array.isArray(rows)) return [];
-    return rows
-      .filter((r) => Number(r.netqty ?? 0) !== 0)
-      .map((r) => ({
-        accountSlot,
-        contract: r.tsym || '',
-        token: r.token || '',
-        netQty: Number(r.netqty ?? 0),
-        avgPrice: Number(r.netavgprc ?? 0),
-      }));
+    return rows.map((r) => ({
+      accountSlot,
+      contract: r.tsym || '',
+      token: r.token || '',
+      netQty: Number(r.netqty ?? 0),
+      avgPrice: Number(r.netavgprc ?? r.daybuyavgprc ?? 0),
+      dayBuyAvgPrice: r.daybuyavgprc ? Number(r.daybuyavgprc) : undefined,
+      daySellAvgPrice: r.daysellavgprc ? Number(r.daysellavgprc) : undefined,
+    }));
   }
 
   async getOpenOrders(accountSlot: AccountSlot): Promise<BrokerOpenOrderSnapshot[]> {
@@ -456,6 +471,9 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
         norenordno?: string;
         tsym?: string;
         trantype?: string;
+        prctyp?: string;
+        prc?: string;
+        trgprc?: string;
         qty?: string;
         fillshares?: string;
         avgprc?: string;
@@ -465,21 +483,67 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
     >('OrderBook', { uid: s.clientId }, s.sessionToken);
 
     if (!Array.isArray(rows)) return [];
+    return rows.map((r) => {
+      const rawStatus = (r.status || '').toUpperCase();
+      const requestedQty = Number(r.qty ?? 0);
+      const filledQty = Number(r.fillshares ?? 0);
+      const status =
+        rawStatus === 'COMPLETE'
+          ? 'COMPLETE'
+          : rawStatus === 'REJECTED'
+            ? 'REJECTED'
+            : rawStatus === 'CANCELED' || rawStatus === 'CANCELLED'
+              ? 'CANCELLED'
+              : filledQty > 0 && filledQty < requestedQty
+                ? 'PARTIAL'
+                : rawStatus === 'TRIGGER_PENDING' || rawStatus === 'PENDING'
+                  ? 'PENDING'
+                  : 'OPEN';
+
+      const rawType = (r.prctyp || '').toUpperCase();
+      const orderType: BrokerOrderType =
+        rawType === 'SL-LMT' ? 'SL-LMT' : rawType === 'MKT' ? 'MKT' : 'LMT';
+
+      return {
+        accountSlot,
+        brokerOrderId: r.norenordno || '',
+        contract: r.tsym || '',
+        side: r.trantype === 'S' ? 'SELL' : 'BUY',
+        orderType,
+        limitPrice: r.prc ? Number(r.prc) : null,
+        triggerPrice: r.trgprc ? Number(r.trgprc) : null,
+        requestedQty,
+        filledQty,
+        avgFillPrice: r.avgprc ? Number(r.avgprc) : null,
+        status,
+        rejectionReason: r.rejreason ?? null,
+      };
+    });
+  }
+
+  async getTradeBook(accountSlot: AccountSlot): Promise<BrokerTradeSnapshot[]> {
+    const s = this.sessions.get(accountSlot)!;
+    if (!s.connected || !s.sessionToken || !s.clientId) return [];
+    const rows = await this.postNoren<
+      Array<{
+        norenordno?: string;
+        tsym?: string;
+        trantype?: string;
+        flqty?: string;
+        flprc?: string;
+        fltm?: string;
+      }>
+    >('TradeBook', { uid: s.clientId, actid: s.accountId || s.clientId }, s.sessionToken);
+
+    if (!Array.isArray(rows)) return [];
     return rows.map((r) => ({
       accountSlot,
       brokerOrderId: r.norenordno || '',
       contract: r.tsym || '',
       side: r.trantype === 'S' ? 'SELL' : 'BUY',
-      requestedQty: Number(r.qty ?? 0),
-      filledQty: Number(r.fillshares ?? 0),
-      avgFillPrice: r.avgprc ? Number(r.avgprc) : null,
-      status:
-        (r.status || '').toUpperCase() === 'COMPLETE'
-          ? 'COMPLETE'
-          : (r.status || '').toUpperCase() === 'REJECTED'
-            ? 'REJECTED'
-            : 'OPEN',
-      rejectionReason: r.rejreason ?? null,
+      quantity: Number(r.flqty ?? 0),
+      price: Number(r.flprc ?? 0),
+      timestamp: r.fltm,
     }));
   }
 

@@ -1,13 +1,16 @@
 import crypto from 'node:crypto';
+import { AccountOrderRateLimiter } from '../../zebu/orderRateLimiter.js';
 import { AccountExecutionDispatcher } from './accountExecutionDispatcher.js';
 import { CandleProcessor } from './candleProcessor.js';
 import { EntrySignalService } from './entrySignalService.js';
+import { AccountExecutionLocks } from './executionLocks.js';
 import { ExitManager } from './exitManager.js';
 import { ExpiryResolver } from './expiryResolver.js';
 import { PositionManager } from './positionManager.js';
 import { ReconciliationService } from './reconciliationService.js';
 import { ReferencePriceService } from './referencePriceService.js';
 import { evaluateLiveTickRisk } from './riskManager.js';
+import { SlOrderManager } from './slOrderManager.js';
 import type { IZeroHeroRepository } from './zeroHeroRepository.js';
 import {
   assertValidTransition,
@@ -34,6 +37,8 @@ export interface ZeroHeroEngineDeps {
   expiryResolver: ExpiryResolver;
   broker: IBrokerExecutionAdapter;
   onBroadcast?: (event: ZeroHeroWsEnvelope) => void;
+  rateLimitMinIntervalMs?: number;
+  pollIntervalMs?: number;
 }
 
 /**
@@ -47,9 +52,12 @@ export class ZeroHeroEngine {
   private readonly candleProcessor = new CandleProcessor();
   private readonly entrySignalService = new EntrySignalService();
   private readonly positionManager = new PositionManager();
-  private readonly exitManager = new ExitManager();
+  private readonly locks = new AccountExecutionLocks();
+  private readonly rateLimiter: AccountOrderRateLimiter;
+  private readonly slOrderManager: SlOrderManager;
+  private readonly exitManager: ExitManager;
   private readonly dispatcher = new AccountExecutionDispatcher();
-  private readonly reconciliationService = new ReconciliationService();
+  private readonly reconciliationService: ReconciliationService;
 
   private readonly sessions = new Map<ZeroHeroIndex, ZeroHeroSessionRecord>();
   private readonly expiries = new Map<ZeroHeroIndex, ExpiryInstrumentMeta>();
@@ -58,7 +66,36 @@ export class ZeroHeroEngine {
   private readonly minuteBuffer = new Map<string, { ce?: OptionCandle; pe?: OptionCandle }>();
   private bootReconciled = false;
 
-  constructor(private readonly deps: ZeroHeroEngineDeps) {}
+  constructor(private readonly deps: ZeroHeroEngineDeps) {
+    this.rateLimiter = new AccountOrderRateLimiter(deps.rateLimitMinIntervalMs ?? 115);
+    this.slOrderManager = new SlOrderManager({
+      rateLimiter: this.rateLimiter,
+      locks: this.locks,
+      repo: deps.repo,
+      pollIntervalMs: deps.pollIntervalMs ?? 200,
+    });
+    this.exitManager = new ExitManager({
+      locks: this.locks,
+      rateLimiter: this.rateLimiter,
+      repo: deps.repo,
+      cancelPollMs: deps.pollIntervalMs ?? 150,
+      retryBackoffMs: deps.pollIntervalMs !== undefined ? deps.pollIntervalMs : 1000,
+      confirmPollMs: deps.pollIntervalMs ?? 250,
+    });
+    this.reconciliationService = new ReconciliationService(this.locks);
+  }
+
+  getExecutionLocks(): AccountExecutionLocks {
+    return this.locks;
+  }
+
+  getSlOrderManager(): SlOrderManager {
+    return this.slOrderManager;
+  }
+
+  onOrderUpdateBurst(): void {
+    this.reconciliationService.scheduleDebouncedReconcile(() => this.reconcileNow(), 1000);
+  }
 
   private emit(
     type: ZeroHeroWsEventType,
@@ -543,6 +580,19 @@ export class ZeroHeroEngine {
           },
         });
         anyOpen = true;
+
+        // Place one-time initial exchange SL-LMT (-50%) if 0 pending BUYs remain
+        const slRes = await this.slOrderManager.placeInitialSlIfReady({
+          position,
+          exchange: expiry.exchange,
+          lotSize: expiry.lotSize,
+          tickSize: expiry.tickSize,
+          executionMode: config.executionMode,
+          broker: this.deps.broker,
+        });
+        if (slRes.placed) {
+          position = slRes.position;
+        }
       }
 
       this.emit('ZERO_HERO_POSITION', position, {
@@ -577,40 +627,111 @@ export class ZeroHeroEngine {
       if (action.kind === 'NONE') continue;
 
       if (action.kind === 'ACTIVATE_COST_STOP') {
-        const updated = this.positionManager.activateCostStop(pos, nowIso);
-        await this.deps.repo.upsertPosition(updated);
-        await this.deps.repo.appendPositionEvent({
-          positionId: updated.id,
-          eventType: 'COST_STOP_ACTIVATED',
-          price: ltp,
-          quantity: updated.openQty,
-          details: { newSlPrice: updated.activeSlPrice },
-        });
-        this.emit('ZERO_HERO_RISK', updated, {
-          index: updated.index,
-          expiryDate: updated.expiryDate,
-          accountSlot: updated.accountSlot,
-        });
-        await this.audit(
-          'SUCCESS',
-          'RiskManager',
-          `Acc ${updated.accountSlot} ${updated.contract}: 2x reached (₹${ltp}); SL moved permanently to cost ₹${updated.activeSlPrice}.`,
-          {
-            index: updated.index,
-            expiryDate: updated.expiryDate,
-            accountSlot: updated.accountSlot,
-          }
-        );
+        const expiry = this.expiries.get(pos.index);
+        const exchange = expiry?.exchange ?? (pos.index === 'SENSEX' ? 'BFO' : 'NFO');
+        const lotSize = expiry?.lotSize ?? (pos.index === 'SENSEX' ? 20 : 75);
+        const tickSize = expiry?.tickSize ?? 0.05;
 
-        const session = this.sessions.get(updated.index);
-        if (session && session.state === 'POSITION_OPEN') {
-          await this.transitionSession(session, 'COST_STOP_ACTIVE');
+        const swap = await this.slOrderManager.executeBreakevenSwap({
+          position: pos,
+          exchange,
+          lotSize,
+          tickSize,
+          executionMode: config.executionMode,
+          broker: this.deps.broker,
+          nowIso,
+        });
+
+        if (swap.swapped) {
+          await this.deps.repo.appendPositionEvent({
+            positionId: swap.position.id,
+            eventType: 'COST_STOP_ACTIVATED',
+            price: ltp,
+            quantity: swap.position.openQty,
+            details: {
+              newSlPrice: swap.position.activeSlPrice,
+              cancelledOldSlCount: swap.cancelledOldSlCount,
+              placedBeSlices: swap.placedBeSlices,
+            },
+          });
+          this.emit('ZERO_HERO_RISK', swap.position, {
+            index: swap.position.index,
+            expiryDate: swap.position.expiryDate,
+            accountSlot: swap.position.accountSlot,
+          });
+          await this.audit(
+            'SUCCESS',
+            'SlOrderManager',
+            `Acc ${swap.position.accountSlot} ${swap.position.contract}: 2x reached (₹${ltp}); cancelled ${swap.cancelledOldSlCount} old SL(s) and placed ${swap.placedBeSlices} Breakeven SL-LMT slice(s) at ₹${swap.position.activeSlPrice}.`,
+            {
+              index: swap.position.index,
+              expiryDate: swap.position.expiryDate,
+              accountSlot: swap.position.accountSlot,
+            }
+          );
+
+          const session = this.sessions.get(swap.position.index);
+          if (session && session.state === 'POSITION_OPEN') {
+            await this.transitionSession(session, 'COST_STOP_ACTIVE');
+          }
+
+          // ATM-Leads-OTM cascade within the SAME account only
+          if (pos.strikeRole === 'ATM') {
+            const siblings = (await this.deps.repo.getOpenPositions()).filter(
+              (s) =>
+                s.accountSlot === pos.accountSlot &&
+                s.index === pos.index &&
+                s.id !== pos.id &&
+                s.strikeRole === 'OTM' &&
+                !s.costStopActivated &&
+                s.openQty > 0
+            );
+            for (const sib of siblings) {
+              await this.slOrderManager.executeBreakevenSwap({
+                position: sib,
+                exchange,
+                lotSize,
+                tickSize,
+                executionMode: config.executionMode,
+                broker: this.deps.broker,
+                nowIso,
+              });
+            }
+          }
         }
         continue;
       }
 
       if (action.kind === 'EXIT') {
-        await this.exitSinglePosition(pos, action.exitReason, config.executionMode, config.orderExecutionPolicy, ltp);
+        await this.exitSinglePosition(
+          pos,
+          action.exitReason,
+          config.executionMode,
+          config.orderExecutionPolicy,
+          ltp
+        );
+
+        // ATM-Leads-OTM cascade within the SAME account only (OTM never cascades to ATM)
+        if (pos.strikeRole === 'ATM') {
+          const siblings = (await this.deps.repo.getOpenPositions()).filter(
+            (s) =>
+              s.accountSlot === pos.accountSlot &&
+              s.index === pos.index &&
+              s.id !== pos.id &&
+              s.strikeRole === 'OTM' &&
+              s.openQty > 0
+          );
+          for (const sib of siblings) {
+            const sibLtp = this.liveOptionLtp.get(sib.instrumentToken) ?? sib.avgEntryPrice;
+            await this.exitSinglePosition(
+              sib,
+              action.exitReason,
+              config.executionMode,
+              config.orderExecutionPolicy,
+              sibLtp
+            );
+          }
+        }
       }
     }
   }
@@ -624,6 +745,8 @@ export class ZeroHeroEngine {
   ): Promise<void> {
     const expiry = this.expiries.get(pos.index);
     const exchange = expiry?.exchange ?? (pos.index === 'SENSEX' ? 'BFO' : 'NFO');
+    const lotSize = expiry?.lotSize ?? (pos.index === 'SENSEX' ? 20 : 75);
+    const tickSize = expiry?.tickSize ?? 0.05;
 
     const result = await this.exitManager.executeExitForPosition({
       position: pos,
@@ -632,6 +755,8 @@ export class ZeroHeroEngine {
       executionMode,
       policy,
       broker: this.deps.broker,
+      lotSize,
+      tickSize,
       referencePrice,
     });
 
@@ -718,49 +843,54 @@ export class ZeroHeroEngine {
   }
 
   /**
-   * Independent backend 15:15 IST compulsory time-exit safeguard.
+   * Independent backend 15:15:00 IST compulsory time-exit safeguard.
+   * Executes all connected accounts in parallel via Promise.allSettled
+   * so one account's delay or failure never blocks the others.
    */
   async execute1515TimeExit(index: ZeroHeroIndex): Promise<void> {
     const config = await this.deps.repo.getConfig();
     const open = (await this.deps.repo.getOpenPositions()).filter(
       (p) => p.index === index && p.openQty > 0
     );
-    for (const pos of open) {
-      const refLtp = this.liveOptionLtp.get(pos.instrumentToken) ?? pos.avgEntryPrice;
-      await this.exitSinglePosition(
-        pos,
-        'TIME_EXIT_15_15',
-        config.executionMode,
-        config.orderExecutionPolicy,
-        refLtp
-      );
-    }
+    await Promise.allSettled(
+      open.map((pos) => {
+        const refLtp = this.liveOptionLtp.get(pos.instrumentToken) ?? pos.avgEntryPrice;
+        return this.exitSinglePosition(
+          pos,
+          'TIME_EXIT_15_15',
+          config.executionMode,
+          config.orderExecutionPolicy,
+          refLtp
+        );
+      })
+    );
   }
 
   /**
    * Emergency Stop: immediately disables new entries and exits all open Zero Hero positions
-   * tagged distinctly as EMERGENCY_EXIT in the ledger.
+   * in parallel across all accounts via Promise.allSettled, tagged distinctly as EMERGENCY_EXIT.
    */
   async emergencyStopAll(): Promise<void> {
     const config = await this.deps.repo.updateConfig({ engineEnabled: false });
     await this.audit(
       'ERROR',
       'EmergencyControl',
-      'EMERGENCY STOP triggered: new entries halted, initiating audited square-off of all open Zero Hero positions.'
+      'EMERGENCY STOP triggered: new entries halted, initiating parallel audited square-off of all open Zero Hero positions.'
     );
 
-    const open = await this.deps.repo.getOpenPositions();
-    for (const pos of open) {
-      if (pos.openQty <= 0) continue;
-      const refLtp = this.liveOptionLtp.get(pos.instrumentToken) ?? pos.avgEntryPrice;
-      await this.exitSinglePosition(
-        pos,
-        'EMERGENCY_EXIT',
-        config.executionMode,
-        config.orderExecutionPolicy,
-        refLtp
-      );
-    }
+    const open = (await this.deps.repo.getOpenPositions()).filter((p) => p.openQty > 0);
+    await Promise.allSettled(
+      open.map((pos) => {
+        const refLtp = this.liveOptionLtp.get(pos.instrumentToken) ?? pos.avgEntryPrice;
+        return this.exitSinglePosition(
+          pos,
+          'EMERGENCY_EXIT',
+          config.executionMode,
+          config.orderExecutionPolicy,
+          refLtp
+        );
+      })
+    );
   }
 
   private async recordDailySummary(session: ZeroHeroSessionRecord): Promise<void> {

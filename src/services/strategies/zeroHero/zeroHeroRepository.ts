@@ -786,8 +786,9 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
         (session_id, signal_id, index_name, expiry_date, account_slot, contract, instrument_token, strike,
          option_side, requested_qty, filled_qty, open_qty, avg_entry_price, initial_sl_price, active_sl_price,
          cost_stop_activation_price, cost_stop_activated, cost_stop_activated_at, target_price, exit_price,
-         exit_reason, brokerage_and_charges, realized_pnl, status, opened_at, closed_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,NOW())
+         exit_reason, brokerage_and_charges, realized_pnl, status, initial_sl_placed, initial_sl_qty, strike_role,
+         opened_at, closed_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,NOW())
        ON CONFLICT (session_id, account_slot) DO UPDATE
        SET filled_qty = EXCLUDED.filled_qty,
            open_qty = EXCLUDED.open_qty,
@@ -803,6 +804,9 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
            brokerage_and_charges = EXCLUDED.brokerage_and_charges,
            realized_pnl = EXCLUDED.realized_pnl,
            status = EXCLUDED.status,
+           initial_sl_placed = EXCLUDED.initial_sl_placed,
+           initial_sl_qty = EXCLUDED.initial_sl_qty,
+           strike_role = EXCLUDED.strike_role,
            opened_at = EXCLUDED.opened_at,
            closed_at = EXCLUDED.closed_at,
            updated_at = NOW()
@@ -832,6 +836,9 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
         pos.brokerageAndCharges,
         pos.realizedPnl,
         pos.status,
+        Boolean(pos.initialSlPlaced ?? false),
+        Number(pos.initialSlQty ?? 0),
+        pos.strikeRole ?? 'OTM',
         pos.openedAt,
         pos.closedAt,
       ]
@@ -868,6 +875,9 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
       brokerageAndCharges: Number(r.brokerage_and_charges),
       realizedPnl: Number(r.realized_pnl),
       status: r.status as ZeroHeroPositionRecord['status'],
+      initialSlPlaced: Boolean(r.initial_sl_placed ?? false),
+      initialSlQty: Number(r.initial_sl_qty ?? 0),
+      strikeRole: (r.strike_role as 'ATM' | 'OTM' | undefined) ?? 'OTM',
       openedAt: r.opened_at ? new Date(r.opened_at as string).toISOString() : null,
       closedAt: r.closed_at ? new Date(r.closed_at as string).toISOString() : null,
       updatedAt: new Date(r.updated_at as string).toISOString(),
