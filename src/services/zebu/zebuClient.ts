@@ -490,6 +490,9 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
       // non-JSON error
     }
     if (!res.ok) {
+      if (endpoint === 'PlaceOrder' || endpoint === 'CancelOrder') {
+        return (parsed ?? { stat: 'Not_Ok', emsg: text.slice(0, 180) }) as T;
+      }
       const emsg =
         parsed && typeof parsed === 'object' && 'emsg' in parsed
           ? String((parsed as { emsg?: string }).emsg)
@@ -665,13 +668,14 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
           stat?: string;
           cash?: string;
           payin?: string;
+          brkcollamt?: string;
           collateral?: string;
           marginused?: string;
         }>('Limits', { uid: s.clientId, actid: s.accountId || s.clientId }, s.sessionToken);
         if (res.stat === 'Ok') {
           const cash = Number(res.cash ?? 0);
           const payin = Number(res.payin ?? 0);
-          const collateral = Number(res.collateral ?? 0);
+          const collateral = Number(res.brkcollamt ?? res.collateral ?? 0);
           const marginUsed = Number(res.marginused ?? 0);
           const availableMargin = Math.max(
             0,
@@ -747,11 +751,13 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
       exch: req.exchange,
       tsym: req.contract,
       qty: String(req.quantity),
+      dscqty: '0',
       prc,
       prd: 'M', // NRML / Normal F&O
       trantype: req.side === 'BUY' ? 'B' : 'S',
       prctyp,
       ret,
+      ordersource: 'API',
       remarks: req.clientIntentId.slice(0, 64),
     };
     if (prctyp === 'SL-LMT' && req.triggerPrice !== undefined) {
