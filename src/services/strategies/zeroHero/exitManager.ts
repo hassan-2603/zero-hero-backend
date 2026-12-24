@@ -271,6 +271,20 @@ export class ExitManager {
         let placed = false;
         let lastErrMsg = '';
         for (let attempt = 1; attempt <= 3 && !placed; attempt += 1) {
+          // Before retrying a failed/timed-out SELL slice, verify live PositionBook netqty
+          // so we NEVER double-sell if Zebu actually accepted/filled the previous attempt.
+          if (attempt > 1) {
+            try {
+              const retryPos = await broker.getOpenPositions(position.accountSlot);
+              const retryBp = retryPos.find((p) => p.contract === position.contract);
+              if (!retryBp || retryBp.netQty <= 0) {
+                placed = true;
+                break;
+              }
+            } catch {
+              // Proceed with retry if PositionBook check itself fails transiently
+            }
+          }
           try {
             const response = await this.rateLimiter.schedule(position.accountSlot, () =>
               broker.placeOrder({
