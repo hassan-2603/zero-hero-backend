@@ -173,7 +173,7 @@ export class AccountExecutionDispatcher {
       locks,
     } = params;
     const tickSize = params.tickSize ?? 0.05;
-    const entryBufferPct = params.entryBufferPct ?? 1.5;
+    const entryBufferPct = params.entryBufferPct ?? 4.0;
 
     if (!signal.contract || !signal.instrumentToken || signal.winningSide === 'AMBIGUOUS') {
       throw new Error('Cannot dispatch entry for an unresolved or ambiguous signal.');
