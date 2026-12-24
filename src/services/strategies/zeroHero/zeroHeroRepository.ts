@@ -369,6 +369,20 @@ export class InMemoryZeroHeroRepository implements IZeroHeroRepository {
   }
 }
 
+function formatPgDate(val: unknown): string {
+  if (typeof val === 'string') return val.slice(0, 10);
+  if (val instanceof Date) {
+    // Format in Asia/Kolkata so local midnight DATE never shifts back 1 day in UTC
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(val);
+  }
+  return String(val).slice(0, 10);
+}
+
 /**
  * Production PostgreSQL repository backed by `pg.Pool`.
  * Enforces DB-level idempotency via UNIQUE constraints & ON CONFLICT.
@@ -511,7 +525,7 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
     );
     return rows.map((r) => ({
       index: r.index_name,
-      expiryDate: new Date(r.expiry_date).toISOString().slice(0, 10),
+      expiryDate: formatPgDate(r.expiry_date),
       exchange: r.exchange,
       isShiftedHoliday: Boolean(r.is_shifted_holiday),
       lotSize: Number(r.lot_size),
@@ -538,7 +552,7 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
     return {
       id: Number(r.id),
       index: r.index_name,
-      expiryDate: new Date(r.expiry_date).toISOString().slice(0, 10),
+      expiryDate: formatPgDate(r.expiry_date),
       expiryId: r.expiry_id ? Number(r.expiry_id) : null,
       state: r.state,
       winningSide: r.winning_side ?? null,
@@ -559,7 +573,7 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
     return rows.map((r) => ({
       id: Number(r.id),
       index: r.index_name,
-      expiryDate: new Date(r.expiry_date).toISOString().slice(0, 10),
+      expiryDate: formatPgDate(r.expiry_date),
       expiryId: r.expiry_id ? Number(r.expiry_id) : null,
       state: r.state,
       winningSide: r.winning_side ?? null,
@@ -637,7 +651,7 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
     return rows.map((r) => ({
       sessionId: Number(r.session_id),
       index: r.index_name,
-      expiryDate: new Date(r.expiry_date).toISOString().slice(0, 10),
+      expiryDate: formatPgDate(r.expiry_date),
       ceContract: r.ce_contract,
       ceStrike: Number(r.ce_strike),
       ceToken: r.ce_token,
@@ -704,7 +718,7 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
         id: Number(r.id),
         sessionId: Number(r.session_id),
         index: r.index_name,
-        expiryDate: new Date(r.expiry_date).toISOString().slice(0, 10),
+        expiryDate: formatPgDate(r.expiry_date),
         idempotencyKey: r.idempotency_key,
         winningSide: r.winning_side,
         contract: r.contract,
@@ -735,7 +749,7 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
       id: Number(r.id),
       sessionId: Number(r.session_id),
       index: r.index_name,
-      expiryDate: new Date(r.expiry_date).toISOString().slice(0, 10),
+      expiryDate: formatPgDate(r.expiry_date),
       idempotencyKey: r.idempotency_key,
       winningSide: r.winning_side,
       contract: r.contract,
@@ -762,7 +776,7 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
       id: Number(r.id),
       sessionId: Number(r.session_id),
       index: r.index_name,
-      expiryDate: new Date(r.expiry_date).toISOString().slice(0, 10),
+      expiryDate: formatPgDate(r.expiry_date),
       idempotencyKey: r.idempotency_key,
       winningSide: r.winning_side,
       contract: r.contract,
@@ -850,7 +864,7 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
       sessionId: Number(r.session_id),
       signalId: Number(r.signal_id),
       index: r.index_name as ZeroHeroIndex,
-      expiryDate: new Date(r.expiry_date as string).toISOString().slice(0, 10),
+      expiryDate: formatPgDate(r.expiry_date as string),
       accountSlot: Number(r.account_slot) as AccountSlot,
       contract: String(r.contract),
       instrumentToken: String(r.instrument_token),
@@ -1055,7 +1069,7 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
     return rows.map((r) => ({
       tradeDate: new Date(r.trade_date).toISOString().slice(0, 10),
       index: r.index_name,
-      expiryDate: new Date(r.expiry_date).toISOString().slice(0, 10),
+      expiryDate: formatPgDate(r.expiry_date),
       accountSlot: Number(r.account_slot) as 0 | AccountSlot,
       dayStatus: r.day_status,
       tradesCount: Number(r.trades_count),

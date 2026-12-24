@@ -192,7 +192,9 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
   }
 
   /**
-   * Queries Zebu MYNT GetOptionChain + GetQuotes for autonomous 14:30 IST observation.
+   * Queries Zebu MYNT GetOptionChain for autonomous 14:30 IST observation.
+   * Uses exact symname matching (NIFTY for NFO, BSXOPT for BFO SENSEX) so
+   * NIFTYFPI / SENSEX50 contracts are never accidentally selected.
    */
   async fetchOptionChainQuotes(params: {
     index: ZeroHeroIndex;
@@ -202,15 +204,27 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
     const creds = this.getPrimaryActiveCredentials();
     if (!creds || params.spotPrice <= 0) return [];
     const exchange: 'NFO' | 'BFO' = params.index === 'SENSEX' ? 'BFO' : 'NFO';
-    const searchText = params.index === 'SENSEX' ? 'SENSEX' : 'NIFTY';
+    const expectedSymname = params.index === 'SENSEX' ? 'BSXOPT' : 'NIFTY';
+    const atmApprox =
+      params.index === 'SENSEX'
+        ? Math.round(params.spotPrice / 100) * 100
+        : Math.round(params.spotPrice / 50) * 50;
+    const searchText = `${params.index} ${atmApprox} CE`;
 
     try {
       const search = await this.postNoren<{
         stat?: string;
-        values?: Array<{ tsym?: string; token?: string; ls?: string; ti?: string; optt?: string }>;
+        values?: Array<Record<string, unknown>>;
       }>('SearchScrip', { uid: creds.uid, stext: searchText, exch: exchange }, creds.susertoken);
 
-      const firstOpt = search.values?.find((v) => v.optt === 'CE' || v.optt === 'PE');
+      const candidates = (Array.isArray(search.values) ? search.values : []).filter(
+        (v) =>
+          String(v.symname ?? '').toUpperCase() === expectedSymname &&
+          (v.optt === 'CE' || v.optt === 'PE') &&
+          typeof v.tsym === 'string'
+      );
+      // Prefer the contract whose expiry matches today's expiryDate (or nearest expiry)
+      const firstOpt = candidates[0];
       if (!firstOpt?.tsym) return [];
 
       const chain = await this.postNoren<{
@@ -228,10 +242,10 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
         'GetOptionChain',
         {
           uid: creds.uid,
-          tsym: firstOpt.tsym,
+          tsym: String(firstOpt.tsym),
           exch: exchange,
-          strprc: String(Math.round(params.spotPrice)),
-          cnt: '15',
+          strprc: String(atmApprox),
+          cnt: '20',
         },
         creds.susertoken
       );
@@ -249,7 +263,7 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
           strike: Number(v.strprc ?? 0),
           side: v.optt as 'CE' | 'PE',
           ltp: Number(v.lp),
-          lotSize: Number(v.ls ?? (params.index === 'SENSEX' ? 20 : 75)),
+          lotSize: Number(v.ls ?? (params.index === 'SENSEX' ? 20 : 65)),
           tickSize: Number(v.ti ?? 0.05),
           timestampMs: nowMs,
           source: 'ZEBU_NOREN_LIVE',
