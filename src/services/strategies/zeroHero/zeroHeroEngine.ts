@@ -193,13 +193,42 @@ export class ZeroHeroEngine {
       broker: this.deps.broker,
     });
 
+    const config = await this.deps.repo.getConfig();
     for (const accRep of report.accountReports) {
       for (const pos of accRep.updatedPositions) {
-        await this.deps.repo.upsertPosition(pos);
-        this.emit('ZERO_HERO_POSITION', pos, {
-          index: pos.index,
-          expiryDate: pos.expiryDate,
-          accountSlot: pos.accountSlot,
+        let finalPos = pos;
+        await this.deps.repo.upsertPosition(finalPos);
+
+        // Post-fill safety net (exact same as NIFTY_INTRADAY): if an OPEN position has not yet
+        // had its one-time initial -50% SL-LMT placed (e.g. a BUY slice was still settling right after entry),
+        // place it now once all BUY orders are complete. Never re-places if manually cancelled on MYNT.
+        if (
+          finalPos.status === 'OPEN' &&
+          !finalPos.initialSlPlaced &&
+          !finalPos.costStopActivated &&
+          finalPos.openQty > 0
+        ) {
+          const expiry = this.expiries.get(finalPos.index);
+          const exchange = expiry?.exchange ?? (finalPos.index === 'SENSEX' ? 'BFO' : 'NFO');
+          const lotSize = expiry?.lotSize ?? (finalPos.index === 'SENSEX' ? 20 : 65);
+          const tickSize = expiry?.tickSize ?? 0.05;
+          const slRes = await this.slOrderManager.placeInitialSlIfReady({
+            position: finalPos,
+            exchange,
+            lotSize,
+            tickSize,
+            executionMode: config.executionMode,
+            broker: this.deps.broker,
+          });
+          if (slRes.placed) {
+            finalPos = slRes.position;
+          }
+        }
+
+        this.emit('ZERO_HERO_POSITION', finalPos, {
+          index: finalPos.index,
+          expiryDate: finalPos.expiryDate,
+          accountSlot: finalPos.accountSlot,
         });
       }
     }
@@ -482,12 +511,14 @@ export class ZeroHeroEngine {
       signal,
       exchange: expiry.exchange,
       officialLotSize: expiry.lotSize,
+      tickSize: expiry.tickSize,
       sizingPremium: nextCandleOpenRef,
       executionMode: config.executionMode,
       policy: config.orderExecutionPolicy,
       capitalConfig,
       participatingAccounts: config.participatingAccounts,
       broker: this.deps.broker,
+      locks: this.locks,
     });
 
     let anyOpen = false;
@@ -602,17 +633,38 @@ export class ZeroHeroEngine {
         });
         anyOpen = true;
 
-        // Place one-time initial exchange SL-LMT (-50%) if 0 pending BUYs remain
-        const slRes = await this.slOrderManager.placeInitialSlIfReady({
-          position,
-          exchange: expiry.exchange,
-          lotSize: expiry.lotSize,
-          tickSize: expiry.tickSize,
-          executionMode: config.executionMode,
-          broker: this.deps.broker,
-        });
-        if (slRes.placed) {
-          position = slRes.position;
+        // Place one-time initial exchange SL-LMT (-50%) once ALL BUY slices settle.
+        // Retries up to 15x (1s apart in prod) if any BUY slice is still OPEN/PENDING/PARTIAL.
+        const slRetryDelayMs = this.deps.pollIntervalMs ?? 1000;
+        for (let slAttempt = 1; slAttempt <= 15; slAttempt += 1) {
+          const slRes = await this.slOrderManager.placeInitialSlIfReady({
+            position,
+            exchange: expiry.exchange,
+            lotSize: expiry.lotSize,
+            tickSize: expiry.tickSize,
+            executionMode: config.executionMode,
+            broker: this.deps.broker,
+          });
+          if (slRes.placed) {
+            position = slRes.position;
+            await this.audit(
+              'SUCCESS',
+              'SlOrderManager',
+              `Acc ${position.accountSlot} ${position.contract}: Initial -50% MYNT SL-LMT placed in ${slRes.executions.length} slice(s) (qty=${position.openQty}, avg=₹${position.avgEntryPrice}, trig=₹${position.initialSlPrice}).`,
+              {
+                index: session.index,
+                expiryDate: session.expiryDate,
+                accountSlot: position.accountSlot,
+              }
+            );
+            break;
+          }
+          if (!slRes.skippedReason?.startsWith('PRE_SL_BLOCKED')) {
+            break;
+          }
+          if (slAttempt < 15 && slRetryDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, slRetryDelayMs));
+          }
         }
       }
 
@@ -650,7 +702,7 @@ export class ZeroHeroEngine {
       if (action.kind === 'ACTIVATE_COST_STOP') {
         const expiry = this.expiries.get(pos.index);
         const exchange = expiry?.exchange ?? (pos.index === 'SENSEX' ? 'BFO' : 'NFO');
-        const lotSize = expiry?.lotSize ?? (pos.index === 'SENSEX' ? 20 : 75);
+        const lotSize = expiry?.lotSize ?? (pos.index === 'SENSEX' ? 20 : 65);
         const tickSize = expiry?.tickSize ?? 0.05;
 
         const swap = await this.slOrderManager.executeBreakevenSwap({
@@ -720,7 +772,7 @@ export class ZeroHeroEngine {
   ): Promise<void> {
     const expiry = this.expiries.get(pos.index);
     const exchange = expiry?.exchange ?? (pos.index === 'SENSEX' ? 'BFO' : 'NFO');
-    const lotSize = expiry?.lotSize ?? (pos.index === 'SENSEX' ? 20 : 75);
+    const lotSize = expiry?.lotSize ?? (pos.index === 'SENSEX' ? 20 : 65);
     const tickSize = expiry?.tickSize ?? 0.05;
 
     const result = await this.exitManager.executeExitForPosition({

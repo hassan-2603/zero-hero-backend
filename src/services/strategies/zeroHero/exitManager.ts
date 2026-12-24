@@ -136,7 +136,7 @@ export class ExitManager {
       referencePrice,
       chargesEstimator,
     } = params;
-    const lotSize = params.lotSize ?? (exchange === 'BFO' ? 20 : 75);
+    const lotSize = params.lotSize ?? (exchange === 'BFO' ? 20 : 65);
     const tickSize = params.tickSize ?? 0.05;
 
     if (position.openQty <= 0 || position.status === 'CLOSED') {

@@ -3,6 +3,7 @@ import {
   roundToTick,
   sliceUnderFreezeQty,
 } from '../../zebu/orderRateLimiter.js';
+import type { AccountExecutionLocks } from './executionLocks.js';
 import type {
   AccountExecutionRecord,
   AccountSlot,
@@ -156,6 +157,8 @@ export class AccountExecutionDispatcher {
     capitalConfig: CapitalSizingConfig;
     participatingAccounts: AccountSlot[];
     broker: IBrokerExecutionAdapter;
+    locks?: AccountExecutionLocks;
+    entryBufferPct?: number; // default 1.5% (same as NIFTY_INTRADAY)
   }): Promise<ParallelEntryAccountOutcome[]> {
     const {
       signal,
@@ -167,8 +170,10 @@ export class AccountExecutionDispatcher {
       capitalConfig,
       participatingAccounts,
       broker,
+      locks,
     } = params;
     const tickSize = params.tickSize ?? 0.05;
+    const entryBufferPct = params.entryBufferPct ?? 1.5;
 
     if (!signal.contract || !signal.instrumentToken || signal.winningSide === 'AMBIGUOUS') {
       throw new Error('Cannot dispatch entry for an unresolved or ambiguous signal.');
@@ -177,6 +182,14 @@ export class AccountExecutionDispatcher {
     const snapshots = await broker.getAccountSnapshots();
     const participatingSet = new Set<AccountSlot>(participatingAccounts);
     const nowIso = new Date().toISOString();
+
+    // Compute exact buffered BUY limit price (+1.5% by default) BEFORE sizing
+    // so Zebu's limit-price margin block NEVER exceeds availableMargin even at 100% capital & 0% reserve.
+    const buyLimitPrice =
+      policy === 'MARKET'
+        ? undefined
+        : roundToTick(sizingPremium * (1 + entryBufferPct / 100), tickSize);
+    const effectiveSizingPremium = buyLimitPrice ?? sizingPremium;
 
     const tasks = snapshots.map(async (account): Promise<ParallelEntryAccountOutcome> => {
       if (!participatingSet.has(account.accountSlot)) {
@@ -199,7 +212,7 @@ export class AccountExecutionDispatcher {
       const sizing = computeAccountOrderSize({
         account,
         capitalConfig,
-        optionPremium: sizingPremium,
+        optionPremium: effectiveSizingPremium,
         officialLotSize,
       });
 
@@ -232,8 +245,6 @@ export class AccountExecutionDispatcher {
         lotSize: officialLotSize,
         exchange,
       });
-      const buyLimitPrice =
-        policy === 'MARKET' ? undefined : roundToTick(sizingPremium * 1.1, tickSize);
 
       let totalFilledQty = 0;
       let totalFillValue = 0;
@@ -241,7 +252,7 @@ export class AccountExecutionDispatcher {
       let anyAccepted = false;
       let lastRejection: string | null = null;
 
-      try {
+      const submitSlices = async () => {
         for (let i = 0; i < slices.length; i += 1) {
           const sliceQty = slices[i];
           const sliceIntentId = slices.length > 1 ? `${baseIntentId}:S${i + 1}` : baseIntentId;
@@ -271,6 +282,14 @@ export class AccountExecutionDispatcher {
           } else {
             lastRejection = res.rejectionReason || 'Entry slice rejected by broker';
           }
+        }
+      };
+
+      try {
+        if (locks) {
+          await locks.withEntryLock(account.accountSlot, submitSlices);
+        } else {
+          await submitSlices();
         }
 
         const weightedAvgFill =
