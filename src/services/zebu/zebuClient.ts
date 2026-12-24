@@ -981,47 +981,56 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
       exchange: 'NFO' | 'BFO',
       strikeInterval: number
     ): Promise<InstrumentMasterRecord[]> => {
-      try {
-        const raw = await this.postNoren<{ stat?: string; values?: Array<Record<string, unknown>> }>(
-          'SearchScrip',
-          { uid: creds.uid, exch: exchange, stext: `${index} ` },
-          creds.susertoken
-        );
-        const values = Array.isArray(raw?.values) ? raw.values : [];
-        const byExpiry = new Map<string, InstrumentMasterRecord>();
+      const expectedSymname = index === 'SENSEX' ? 'BSXOPT' : 'NIFTY';
+      const searchQueries =
+        index === 'SENSEX'
+          ? ['SENSEX 80000 CE', 'SENSEX 85000 CE', 'SENSEX 75000 CE']
+          : ['NIFTY 25000 CE', 'NIFTY 24000 CE', 'NIFTY 26000 CE'];
 
-        for (const v of values) {
-          const symname = String(v.symname ?? '').toUpperCase();
-          const tsym = String(v.tsym ?? '').toUpperCase();
-          if (symname && symname !== index) continue;
-          if (!symname && !tsym.startsWith(index)) continue;
-          if (v.optt !== 'CE' && v.optt !== 'PE') continue;
+      const byExpiry = new Map<string, InstrumentMasterRecord>();
 
-          const ls = Number(v.ls ?? 0);
-          const ti = Number(v.ti ?? 0.05);
-          if (!Number.isFinite(ls) || ls <= 0) continue;
+      for (const stext of searchQueries) {
+        try {
+          const raw = await this.postNoren<{ stat?: string; values?: Array<Record<string, unknown>> }>(
+            'SearchScrip',
+            { uid: creds.uid, exch: exchange, stext },
+            creds.susertoken
+          );
+          const values = Array.isArray(raw?.values) ? raw.values : [];
 
-          const expiryDate = parseExpiryDate(v);
-          if (!expiryDate) continue;
+          for (const v of values) {
+            const symname = String(v.symname ?? '').toUpperCase();
+            if (symname !== expectedSymname) continue;
+            if (v.optt !== 'CE' && v.optt !== 'PE') continue;
 
-          if (!byExpiry.has(expiryDate)) {
-            byExpiry.set(expiryDate, {
-              index,
-              exchange,
-              expiryDate,
-              lotSize: ls,
-              tickSize: ti > 0 ? ti : 0.05,
-              strikeInterval,
-              source: 'ZEBU_SEARCH_SCRIP',
-            });
+            const ls = Number(v.ls ?? 0);
+            const ti = Number(v.ti ?? 0.05);
+            if (!Number.isFinite(ls) || ls <= 0) continue;
+
+            const expiryDate = parseExpiryDate(v);
+            if (!expiryDate) continue;
+
+            if (!byExpiry.has(expiryDate)) {
+              byExpiry.set(expiryDate, {
+                index,
+                exchange,
+                expiryDate,
+                lotSize: ls,
+                tickSize: ti > 0 ? ti : 0.05,
+                strikeInterval,
+                source: 'ZEBU_SEARCH_SCRIP',
+              });
+            }
           }
+          if (byExpiry.size > 0) break;
+        } catch {
+          // Try next strike query
         }
-        return Array.from(byExpiry.values()).sort((a, b) =>
-          a.expiryDate.localeCompare(b.expiryDate)
-        );
-      } catch {
-        return [];
       }
+
+      return Array.from(byExpiry.values()).sort((a, b) =>
+        a.expiryDate.localeCompare(b.expiryDate)
+      );
     };
 
     const [niftyRecs, sensexRecs] = await Promise.all([
