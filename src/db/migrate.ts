@@ -14,8 +14,10 @@ const UP_FILES = [
   '002_hardened_sl_exit_fields.sql',
   '003_remove_paper_mode.sql',
   '004_zebu_encrypted_credentials.sql',
+  '005_zero_reserved_margin.sql',
 ];
 const DOWN_FILES = [
+  '005_zero_reserved_margin.down.sql',
   '004_zebu_encrypted_credentials.down.sql',
   '003_remove_paper_mode.down.sql',
   '002_hardened_sl_exit_fields.down.sql',
