@@ -62,7 +62,7 @@ export const LOCKED_ZERO_HERO_RULES = Object.freeze({
   initialSlMultiplier: 0.5,
   costStopActivationMultiplier: 2.0,
   targetMultiplier: 3.0,
-  observationTimeIST: '14:30:00',
+  observationTimeIST: '14:29:00',
   entryDeadlineIST: '15:05:00',
   timeExitIST: '15:15:00',
   maxTradesPerIndexPerExpiry: 1,

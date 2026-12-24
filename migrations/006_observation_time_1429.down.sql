@@ -1,0 +1,9 @@
+-- Migration 006 Rollback (DOWN)
+
+UPDATE zero_hero_strategy_config
+SET observation_time_ist = '14:30:00',
+    updated_at = NOW()
+WHERE id = 1;
+
+ALTER TABLE zero_hero_strategy_config
+  ALTER COLUMN observation_time_ist SET DEFAULT '14:30:00';

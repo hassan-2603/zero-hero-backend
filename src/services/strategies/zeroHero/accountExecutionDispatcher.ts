@@ -1,3 +1,8 @@
+import {
+  AccountOrderRateLimiter,
+  roundToTick,
+  sliceUnderFreezeQty,
+} from '../../zebu/orderRateLimiter.js';
 import type {
   AccountExecutionRecord,
   AccountSlot,
@@ -138,10 +143,13 @@ export interface ParallelEntryAccountOutcome {
 export class AccountExecutionDispatcher {
   private readonly submittedIntentIds = new Set<string>();
 
+  constructor(private readonly rateLimiter: AccountOrderRateLimiter = new AccountOrderRateLimiter(115)) {}
+
   async dispatchParallelEntry(params: {
     signal: ZeroHeroSignalRecord;
     exchange: 'NFO' | 'BFO';
     officialLotSize: number;
+    tickSize?: number;
     sizingPremium: number;
     executionMode: ExecutionMode;
     policy: OrderExecutionPolicy;
@@ -160,6 +168,7 @@ export class AccountExecutionDispatcher {
       participatingAccounts,
       broker,
     } = params;
+    const tickSize = params.tickSize ?? 0.05;
 
     if (!signal.contract || !signal.instrumentToken || signal.winningSide === 'AMBIGUOUS') {
       throw new Error('Cannot dispatch entry for an unresolved or ambiguous signal.');
@@ -204,31 +213,76 @@ export class AccountExecutionDispatcher {
         };
       }
 
-      const intentId = `ZH-ENTRY:${signal.index}:${signal.expiryDate}:SIG${signal.id}:ACC${account.accountSlot}`;
-      if (this.submittedIntentIds.has(intentId)) {
+      const baseIntentId = `ZH-ENTRY:${signal.index}:${signal.expiryDate}:SIG${signal.id}:ACC${account.accountSlot}`;
+      if (this.submittedIntentIds.has(baseIntentId)) {
         return {
           accountSlot: account.accountSlot,
           skipped: true,
-          skippedReason: `Duplicate entry intent blocked (${intentId}).`,
+          skippedReason: `Duplicate entry intent blocked (${baseIntentId}).`,
           sizing,
           execution: null,
         };
       }
 
-      this.submittedIntentIds.add(intentId);
+      this.submittedIntentIds.add(baseIntentId);
+
+      // Freeze-qty slicing (NFO NIFTY: 1,755 | BFO SENSEX: 1,000) through <10/sec FIFO rate limiter
+      const slices = sliceUnderFreezeQty({
+        totalQty: sizing.orderQuantity,
+        lotSize: officialLotSize,
+        exchange,
+      });
+      const buyLimitPrice =
+        policy === 'MARKET' ? undefined : roundToTick(sizingPremium * 1.1, tickSize);
+
+      let totalFilledQty = 0;
+      let totalFillValue = 0;
+      let firstOrderId: string | null = null;
+      let anyAccepted = false;
+      let lastRejection: string | null = null;
 
       try {
-        const res = await broker.placeOrder({
-          accountSlot: account.accountSlot,
-          clientIntentId: intentId,
-          exchange,
-          contract: signal.contract!,
-          token: signal.instrumentToken!,
-          side: 'BUY',
-          quantity: sizing.orderQuantity,
-          policy,
-          referencePrice: sizingPremium,
-        });
+        for (let i = 0; i < slices.length; i += 1) {
+          const sliceQty = slices[i];
+          const sliceIntentId = slices.length > 1 ? `${baseIntentId}:S${i + 1}` : baseIntentId;
+          const res = await this.rateLimiter.schedule(account.accountSlot, () =>
+            broker.placeOrder({
+              accountSlot: account.accountSlot,
+              clientIntentId: sliceIntentId,
+              exchange,
+              contract: signal.contract!,
+              token: signal.instrumentToken!,
+              side: 'BUY',
+              quantity: sliceQty,
+              policy,
+              orderType: policy === 'MARKET' ? 'MKT' : 'LMT',
+              limitPrice: buyLimitPrice,
+              referencePrice: buyLimitPrice ?? sizingPremium,
+            })
+          );
+
+          if (res.accepted && res.status !== 'REJECTED') {
+            anyAccepted = true;
+            if (!firstOrderId && res.brokerOrderId) firstOrderId = res.brokerOrderId;
+            if (res.filledQty > 0 && res.avgFillPrice !== null) {
+              totalFilledQty += res.filledQty;
+              totalFillValue += res.filledQty * res.avgFillPrice;
+            }
+          } else {
+            lastRejection = res.rejectionReason || 'Entry slice rejected by broker';
+          }
+        }
+
+        const weightedAvgFill =
+          totalFilledQty > 0 ? Number((totalFillValue / totalFilledQty).toFixed(4)) : null;
+        const orderStatus =
+          !anyAccepted && totalFilledQty === 0
+            ? 'REJECTED'
+            : totalFilledQty >= sizing.orderQuantity
+              ? 'COMPLETE'
+              : totalFilledQty > 0
+                ? 'PARTIAL'
+                : 'OPEN';
 
         return {
           accountSlot: account.accountSlot,
@@ -241,16 +295,16 @@ export class AccountExecutionDispatcher {
             accountSlot: account.accountSlot,
             index: signal.index,
             executionMode,
-            intentId,
+            intentId: baseIntentId,
             purpose: 'ENTRY',
             side: 'BUY',
             contract: signal.contract!,
             requestedQty: sizing.orderQuantity,
-            filledQty: res.filledQty,
-            avgFillPrice: res.avgFillPrice,
-            brokerOrderId: res.brokerOrderId,
-            orderStatus: res.status,
-            rejectionReason: res.rejectionReason,
+            filledQty: totalFilledQty,
+            avgFillPrice: weightedAvgFill,
+            brokerOrderId: firstOrderId,
+            orderStatus,
+            rejectionReason: anyAccepted ? null : lastRejection,
             createdAt: nowIso,
             updatedAt: nowIso,
           },
@@ -268,15 +322,16 @@ export class AccountExecutionDispatcher {
             accountSlot: account.accountSlot,
             index: signal.index,
             executionMode,
-            intentId,
+            intentId: baseIntentId,
             purpose: 'ENTRY',
             side: 'BUY',
             contract: signal.contract!,
             requestedQty: sizing.orderQuantity,
-            filledQty: 0,
-            avgFillPrice: null,
-            brokerOrderId: null,
-            orderStatus: 'REJECTED',
+            filledQty: totalFilledQty,
+            avgFillPrice:
+              totalFilledQty > 0 ? Number((totalFillValue / totalFilledQty).toFixed(4)) : null,
+            brokerOrderId: firstOrderId,
+            orderStatus: totalFilledQty > 0 ? 'PARTIAL' : 'REJECTED',
             rejectionReason: err instanceof Error ? err.message : 'Broker submission error',
             createdAt: nowIso,
             updatedAt: nowIso,

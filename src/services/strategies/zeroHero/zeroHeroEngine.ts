@@ -56,7 +56,7 @@ export class ZeroHeroEngine {
   private readonly rateLimiter: AccountOrderRateLimiter;
   private readonly slOrderManager: SlOrderManager;
   private readonly exitManager: ExitManager;
-  private readonly dispatcher = new AccountExecutionDispatcher();
+  private readonly dispatcher: AccountExecutionDispatcher;
   private readonly reconciliationService: ReconciliationService;
 
   private readonly sessions = new Map<ZeroHeroIndex, ZeroHeroSessionRecord>();
@@ -82,6 +82,7 @@ export class ZeroHeroEngine {
       retryBackoffMs: deps.pollIntervalMs !== undefined ? deps.pollIntervalMs : 1000,
       confirmPollMs: deps.pollIntervalMs ?? 250,
     });
+    this.dispatcher = new AccountExecutionDispatcher(this.rateLimiter);
     this.reconciliationService = new ReconciliationService(this.locks);
   }
 

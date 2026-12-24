@@ -36,8 +36,8 @@ export class ZeroHeroScheduler {
     const indices: ZeroHeroIndex[] = ['NIFTY', 'SENSEX'];
 
     for (const index of indices) {
-      if (timeStr >= '14:30:00' && timeStr < '15:05:00') {
-        const key = `${dateStr}:${index}:14_30`;
+      if (timeStr >= '14:29:00' && timeStr < '15:05:00') {
+        const key = `${dateStr}:${index}:14_29`;
         if (!this.firedKeys.has(key)) {
           this.firedKeys.add(key);
           await this.hooks.on1430Observation(index, now);
