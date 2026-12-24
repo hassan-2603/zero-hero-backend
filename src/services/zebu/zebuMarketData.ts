@@ -56,6 +56,7 @@ export class ZebuMarketDataFeed {
   private connected = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private candleFlushTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
 
   private readonly optionMetaByKey = new Map<string, OptionSubscriptionMeta>();
@@ -144,6 +145,10 @@ export class ZebuMarketDataFeed {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    if (this.candleFlushTimer) {
+      clearInterval(this.candleFlushTimer);
+      this.candleFlushTimer = null;
+    }
     if (this.ws) {
       try {
         this.ws.close();
@@ -194,6 +199,7 @@ export class ZebuMarketDataFeed {
             this.callbacks.onFeedStatusChange(true, 'Zebu NorenWSTP WebSocket authenticated.');
             this.subscribeAll();
             this.startHeartbeat();
+            this.startCandleFlushTimer();
           } else {
             this.connected = false;
             this.callbacks.onFeedStatusChange(false, `Zebu NorenWSTP auth failed: ${msg.s || 'ERR'}`);
@@ -235,6 +241,54 @@ export class ZebuMarketDataFeed {
         this.ws.send(JSON.stringify({ t: 'h' }));
       }
     }, 25_000);
+  }
+
+  private startCandleFlushTimer(): void {
+    if (this.candleFlushTimer) clearInterval(this.candleFlushTimer);
+    this.candleFlushTimer = setInterval(() => {
+      this.flushRolledOverCandles(Date.now());
+    }, 1000);
+  }
+
+  flushRolledOverCandles(nowMs: number): void {
+    const currentMinuteSec = Math.floor(nowMs / 60_000) * 60;
+    for (const [index, cur] of this.spotCandles.entries()) {
+      if (cur.minuteSec < currentMinuteSec) {
+        const completed = {
+          time: cur.minuteSec,
+          open: cur.open,
+          high: cur.high,
+          low: cur.low,
+          close: cur.close,
+        };
+        const hist = this.spotHistory.get(index) ?? [];
+        hist.push(completed);
+        if (hist.length > 500) hist.shift();
+        this.spotHistory.set(index, hist);
+        this.callbacks.onSpotCandle(index, completed);
+        this.spotCandles.delete(index);
+      }
+    }
+    for (const [key, cur] of this.optionCandles.entries()) {
+      if (cur.minuteSec < currentMinuteSec) {
+        const meta = this.optionMetaByKey.get(key);
+        if (meta) {
+          this.callbacks.onOptionCandleComplete({
+            index: meta.index,
+            token: meta.token,
+            contract: meta.contract,
+            side: meta.side,
+            time: cur.minuteSec,
+            open: cur.open,
+            high: cur.high,
+            low: cur.low,
+            close: cur.close,
+            isComplete: true,
+          });
+        }
+        this.optionCandles.delete(key);
+      }
+    }
   }
 
   private scheduleReconnect(): void {

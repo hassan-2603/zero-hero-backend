@@ -273,6 +273,7 @@ export class SlOrderManager {
       const updatedPos: ZeroHeroPositionRecord = {
         ...position,
         avgEntryPrice: avgBuyPrice,
+        filledQty: Math.max(position.filledQty, liveNetQty),
         openQty: liveNetQty,
         initialSlPrice: triggerPrice,
         activeSlPrice: triggerPrice,

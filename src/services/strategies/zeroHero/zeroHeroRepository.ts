@@ -1067,7 +1067,7 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
       [start, end]
     );
     return rows.map((r) => ({
-      tradeDate: new Date(r.trade_date).toISOString().slice(0, 10),
+      tradeDate: formatPgDate(r.trade_date),
       index: r.index_name,
       expiryDate: formatPgDate(r.expiry_date),
       accountSlot: Number(r.account_slot) as 0 | AccountSlot,
@@ -1115,7 +1115,7 @@ export class PgZeroHeroRepository implements IZeroHeroRepository {
     return rows.map((r) => ({
       eventId: r.event_id,
       index: r.index_name ?? null,
-      expiryDate: r.expiry_date ? new Date(r.expiry_date).toISOString().slice(0, 10) : null,
+      expiryDate: r.expiry_date ? formatPgDate(r.expiry_date) : null,
       accountSlot: r.account_slot ? (Number(r.account_slot) as AccountSlot) : null,
       severity: r.severity,
       source: r.source,

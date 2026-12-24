@@ -175,12 +175,14 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
     return broker.getLiveLotSizes();
   };
 
-  const ensureMarketFeedConnected = () => {
+  const ensureMarketFeedConnected = (syncExpiries = true) => {
     const creds = broker.getPrimaryActiveCredentials();
     if (creds && !marketFeed.isConnected()) {
       marketFeed.connectWithSession(creds);
     }
-    void syncBrokerMasterAndExpiries();
+    if (syncExpiries) {
+      void syncBrokerMasterAndExpiries();
+    }
   };
 
   const autoLoginScheduler = new ZebuAutoLoginScheduler({
@@ -212,9 +214,12 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
 
   const scheduler = new ZeroHeroScheduler({
     on1430Observation: async (index, now) => {
+      const liveSnap = engine.getLiveStatusSnapshot();
+      if (!liveSnap[index].eligibleToday) {
+        return;
+      }
       const spots = marketFeed.getSpotTelemetry();
       const spotPrice = spots[index].ltp;
-      const liveSnap = engine.getLiveStatusSnapshot();
       const expiryDate = liveSnap[index].expiryDate;
       await repo.appendAuditLog({
         index,
@@ -685,6 +690,21 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
     const report = await engine.reconcileNow();
     res.json({ message: report.ok ? 'Broker reconciled.' : 'Discrepancies found.', report });
   });
+  app.post('/api/positions/close', async (req, res) => {
+    const positionId = Number(req.body?.positionId);
+    const accountSlot = Number(req.body?.accountSlot) as AccountSlot;
+    if (!Number.isFinite(positionId) || !(accountSlot >= 1 && accountSlot <= 4)) {
+      res.status(400).json({ error: 'Invalid positionId or accountSlot.' });
+      return;
+    }
+    const closed = await engine.closePositionById(positionId, accountSlot);
+    if (!closed) {
+      res.status(404).json({ error: 'Open position not found.' });
+      return;
+    }
+    res.json({ message: `Exit dispatched for position ${positionId} (Acc ${accountSlot}).` });
+  });
+
   app.post('/api/emergency-stop', async (_req, res) => {
     await engine.emergencyStopAll();
     res.json({ message: 'Emergency stop executed.' });
@@ -716,8 +736,10 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
     engine,
     repo,
     broker,
+    marketFeed,
     scheduler,
     autoLoginScheduler,
+    syncBrokerMasterAndExpiries,
     ensureMarketFeedConnected,
     restoreExecutionPreferences,
   };
@@ -731,8 +753,10 @@ if (isMain || process.env.START_SERVER === 'true') {
     server,
     engine,
     broker,
+    marketFeed,
     scheduler,
     autoLoginScheduler,
+    syncBrokerMasterAndExpiries,
     ensureMarketFeedConnected,
     restoreExecutionPreferences,
   } = createAppServer();
@@ -740,9 +764,14 @@ if (isMain || process.env.START_SERVER === 'true') {
     await restoreExecutionPreferences();
     const restored = await broker.restoreUnexpiredSessionsOnBoot();
     if (restored.length > 0) {
-      ensureMarketFeedConnected();
+      ensureMarketFeedConnected(false);
+      await syncBrokerMasterAndExpiries();
     }
     await engine.initializeAndRecover();
+    const subsToRestore = await engine.getOptionSubscriptionsToRestore();
+    for (const sub of subsToRestore) {
+      marketFeed.subscribeOption(sub);
+    }
     scheduler.start(1000);
     autoLoginScheduler.start(15_000);
     server.listen(PORT, () => {

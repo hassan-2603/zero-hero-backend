@@ -168,6 +168,13 @@ export class ZeroHeroEngine {
    * 4. Never auto-enable LIVE_AUTO on boot.
    */
   async initializeAndRecover(): Promise<{ reconciled: boolean; discrepancies: string[] }> {
+    const persistedExpiries = await this.deps.repo.getLatestExpiries();
+    for (const e of persistedExpiries) {
+      if (!this.expiries.has(e.index)) {
+        this.expiries.set(e.index, e);
+      }
+    }
+
     const persistedSessions = await this.deps.repo.getActiveSessions();
     for (const s of persistedSessions) {
       this.sessions.set(s.index, s);
@@ -175,7 +182,8 @@ export class ZeroHeroEngine {
 
     const persistedRefs = await this.deps.repo.getReferencePrices();
     for (const r of persistedRefs) {
-      if (!this.references.has(r.index)) {
+      const activeSess = this.sessions.get(r.index);
+      if (activeSess && r.expiryDate === activeSess.expiryDate && !this.references.has(r.index)) {
         this.references.set(r.index, r);
       }
     }
@@ -230,6 +238,25 @@ export class ZeroHeroEngine {
           expiryDate: finalPos.expiryDate,
           accountSlot: finalPos.accountSlot,
         });
+
+        if (finalPos.status === 'CLOSED') {
+          const remainingForIndex = (await this.deps.repo.getOpenPositions()).filter(
+            (p) => p.index === finalPos.index && p.sessionId === finalPos.sessionId && p.openQty > 0
+          );
+          const sess = this.sessions.get(finalPos.index);
+          if (sess && remainingForIndex.length === 0 && !TERMINAL_STATES.has(sess.state)) {
+            const terminal: ZeroHeroState =
+              finalPos.exitReason === 'SL'
+                ? 'COMPLETED_SL'
+                : finalPos.exitReason === 'COST_STOP_BE'
+                  ? 'COMPLETED_BE'
+                  : finalPos.exitReason === 'TARGET'
+                    ? 'COMPLETED_TARGET'
+                    : 'COMPLETED_TIME_EXIT';
+            await this.transitionSession(sess, terminal);
+            await this.recordDailySummary(sess);
+          }
+        }
       }
     }
 
@@ -298,6 +325,15 @@ export class ZeroHeroEngine {
         ok: false,
         record: null,
         reason: `Session for ${index} (${session.expiryDate}) is already in ${session.state}.`,
+      };
+    }
+
+    const existingRef = this.references.get(index);
+    if (session.state !== 'WAITING_FOR_14_30' || existingRef) {
+      return {
+        ok: Boolean(existingRef),
+        record: existingRef ?? null,
+        reason: `References already captured for ${index} (${session.expiryDate}, state=${session.state}).`,
       };
     }
 
@@ -960,6 +996,69 @@ export class ZeroHeroEngine {
       lossCount: combinedLosses,
       netPnl: Number(combinedPnl.toFixed(4)),
     });
+  }
+
+  async closePositionById(positionId: number, accountSlot: AccountSlot): Promise<boolean> {
+    const config = await this.deps.repo.getConfig();
+    const open = await this.deps.repo.getOpenPositions();
+    const pos = open.find((p) => p.id === positionId && p.accountSlot === accountSlot && p.openQty > 0);
+    if (!pos) return false;
+    const refLtp = this.liveOptionLtp.get(pos.instrumentToken) ?? pos.avgEntryPrice;
+    await this.exitSinglePosition(
+      pos,
+      'MANUAL_EXIT',
+      config.executionMode,
+      config.orderExecutionPolicy,
+      refLtp
+    );
+    return true;
+  }
+
+  async getOptionSubscriptionsToRestore(): Promise<
+    Array<{
+      index: ZeroHeroIndex;
+      exchange: 'NFO' | 'BFO';
+      token: string;
+      contract: string;
+      side: 'CE' | 'PE';
+    }>
+  > {
+    const subs = new Map<
+      string,
+      { index: ZeroHeroIndex; exchange: 'NFO' | 'BFO'; token: string; contract: string; side: 'CE' | 'PE' }
+    >();
+    for (const [index, ref] of this.references.entries()) {
+      const sess = this.sessions.get(index);
+      if (!sess || TERMINAL_STATES.has(sess.state)) continue;
+      const exch: 'NFO' | 'BFO' = index === 'SENSEX' ? 'BFO' : 'NFO';
+      subs.set(`${exch}|${ref.ceToken}`, {
+        index,
+        exchange: exch,
+        token: ref.ceToken,
+        contract: ref.ceContract,
+        side: 'CE',
+      });
+      subs.set(`${exch}|${ref.peToken}`, {
+        index,
+        exchange: exch,
+        token: ref.peToken,
+        contract: ref.peContract,
+        side: 'PE',
+      });
+    }
+    const openPos = await this.deps.repo.getOpenPositions();
+    for (const pos of openPos) {
+      if (pos.openQty <= 0) continue;
+      const exch: 'NFO' | 'BFO' = pos.index === 'SENSEX' ? 'BFO' : 'NFO';
+      subs.set(`${exch}|${pos.instrumentToken}`, {
+        index: pos.index,
+        exchange: exch,
+        token: pos.instrumentToken,
+        contract: pos.contract,
+        side: pos.optionSide,
+      });
+    }
+    return Array.from(subs.values());
   }
 
   getLiveStatusSnapshot() {

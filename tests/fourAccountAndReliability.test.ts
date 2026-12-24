@@ -4,6 +4,7 @@ import { ExpiryResolver } from '../src/services/strategies/zeroHero/expiryResolv
 import { ZeroHeroEngine } from '../src/services/strategies/zeroHero/zeroHeroEngine.js';
 import { InMemoryZeroHeroRepository } from '../src/services/strategies/zeroHero/zeroHeroRepository.js';
 import { ZeroHeroScheduler } from '../src/services/strategies/zeroHero/zeroHeroScheduler.js';
+import { ZebuMarketDataFeed } from '../src/services/zebu/zebuMarketData.js';
 import type {
   AccountSlot,
   BrokerAccountSnapshot,
@@ -357,5 +358,116 @@ describe('Zero Hero — Four-Account Parallel Execution, Sizing & Reliability', 
     const closed = await repo.getAllPositions();
     expect(closed[0].exitReason).toBe('EMERGENCY_EXIT');
     expect(closed[0].openQty).toBe(0);
+  });
+
+  it('recovers MONITORING_CE_PE cleanly across restart without invalid transition and restores option subscriptions', async () => {
+    const repo = new InMemoryZeroHeroRepository();
+    const broker = new MockFourAccountBroker();
+    const resolver = new ExpiryResolver({
+      getUpcomingExpiries: async (index) => [
+        {
+          index,
+          exchange: index === 'SENSEX' ? 'BFO' : 'NFO',
+          expiryDate: '2026-12-24',
+          lotSize: index === 'NIFTY' ? 65 : 20,
+          tickSize: 0.05,
+          strikeInterval: index === 'NIFTY' ? 50 : 100,
+          source: 'ZEBU_SEARCH_SCRIP',
+        },
+      ],
+    });
+
+    const engine1 = new ZeroHeroEngine({ repo, expiryResolver: resolver, broker });
+    await engine1.evaluateExpiryForDate('SENSEX', '2026-12-24');
+    const observedAt = new Date('2026-12-24T14:29:05+05:30');
+    const quotes: OptionContractQuote[] = [
+      {
+        index: 'SENSEX',
+        expiryDate: '2026-12-24',
+        exchange: 'BFO',
+        contract: 'SENSEX26D2482700CE',
+        token: 'S_CE',
+        strike: 82700,
+        side: 'CE',
+        ltp: 60,
+        lotSize: 20,
+        tickSize: 0.05,
+        timestampMs: observedAt.getTime(),
+        source: 'ZEBU_GETQUOTES_LIVE',
+      },
+      {
+        index: 'SENSEX',
+        expiryDate: '2026-12-24',
+        exchange: 'BFO',
+        contract: 'SENSEX26D2482100PE',
+        token: 'S_PE',
+        strike: 82100,
+        side: 'PE',
+        ltp: 60,
+        lotSize: 20,
+        tickSize: 0.05,
+        timestampMs: observedAt.getTime(),
+        source: 'ZEBU_GETQUOTES_LIVE',
+      },
+    ];
+    const firstCap = await engine1.capture1430References({
+      index: 'SENSEX',
+      underlyingSpot: 82400,
+      chainQuotes: quotes,
+      observedAt,
+    });
+    expect(firstCap.ok).toBe(true);
+
+    // Simulated restart during MONITORING_CE_PE
+    const engine2 = new ZeroHeroEngine({ repo, expiryResolver: resolver, broker });
+    await engine2.initializeAndRecover();
+    const subs = await engine2.getOptionSubscriptionsToRestore();
+    expect(subs.map((s) => s.token).sort()).toEqual(['S_CE', 'S_PE']);
+
+    // Scheduler re-firing 14:29 after restart must NOT throw invalid transition
+    const secondCap = await engine2.capture1430References({
+      index: 'SENSEX',
+      underlyingSpot: 82400,
+      chainQuotes: quotes,
+      observedAt: new Date('2026-12-24T14:32:00+05:30'),
+    });
+    expect(secondCap.ok).toBe(true);
+    expect(secondCap.record?.ceToken).toBe('S_CE');
+  });
+
+  it('flushes rolled-over 1m option candles via server clock even if next-minute tick pauses', () => {
+    const completed: OptionCandle[] = [];
+    const feed = new ZebuMarketDataFeed({
+      onSpotTick: () => {},
+      onSpotCandle: () => {},
+      onOptionTick: () => {},
+      onOptionCandleComplete: (c) => completed.push(c),
+      onFeedStatusChange: () => {},
+    });
+
+    feed.subscribeOption({
+      index: 'SENSEX',
+      exchange: 'BFO',
+      token: 'S_CE',
+      contract: 'SENSEX26D2482700CE',
+      side: 'CE',
+    });
+
+    // Inject internal tick via handleTickMessage behavior using updateOptionCandle via private call helper
+    const baseMs = Math.floor(Date.now() / 60_000) * 60_000;
+    const minSec = Math.floor(baseMs / 1000);
+    (feed as unknown as {
+      updateOptionCandle: (k: string, m: unknown, ms: number, ltp: number) => void;
+    }).updateOptionCandle(
+      'BFO|S_CE',
+      { index: 'SENSEX', exchange: 'BFO', token: 'S_CE', contract: 'SENSEX26D2482700CE', side: 'CE' },
+      minSec,
+      106
+    );
+
+    feed.flushRolledOverCandles(baseMs + 60_000);
+    expect(completed).toHaveLength(1);
+    expect(completed[0].time).toBe(minSec);
+    expect(completed[0].close).toBe(106);
   });
 });
