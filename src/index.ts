@@ -13,7 +13,10 @@ import {
   type IZeroHeroRepository,
 } from './services/strategies/zeroHero/zeroHeroRepository.js';
 import { ZeroHeroScheduler } from './services/strategies/zeroHero/zeroHeroScheduler.js';
-import type { AccountSlot } from './services/strategies/zeroHero/zeroHeroTypes.js';
+import {
+  getISTDateTimeParts,
+  type AccountSlot,
+} from './services/strategies/zeroHero/zeroHeroTypes.js';
 import { WsHub } from './services/ws/wsHub.js';
 import { CryptoVault } from './services/security/cryptoVault.js';
 import { ZebuAutoLoginScheduler } from './services/zebu/zebuAutoLoginScheduler.js';
@@ -162,11 +165,22 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
     },
   });
 
+  const syncBrokerMasterAndExpiries = async () => {
+    const records = await broker.syncLiveInstrumentMaster();
+    if (records.length > 0) {
+      const todayIST = getISTDateTimeParts().dateStr;
+      await engine.evaluateExpiryForDate('NIFTY', todayIST);
+      await engine.evaluateExpiryForDate('SENSEX', todayIST);
+    }
+    return broker.getLiveLotSizes();
+  };
+
   const ensureMarketFeedConnected = () => {
     const creds = broker.getPrimaryActiveCredentials();
     if (creds && !marketFeed.isConnected()) {
       marketFeed.connectWithSession(creds);
     }
+    void syncBrokerMasterAndExpiries();
   };
 
   const autoLoginScheduler = new ZebuAutoLoginScheduler({
@@ -346,8 +360,10 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
   const buildCapitalPreviewRows = async (
     cap: import('./services/strategies/zeroHero/zeroHeroTypes.js').CapitalSizingConfig,
     optionPremium = 35,
-    officialLotSize = 75
+    officialLotSize?: number
   ) => {
+    const liveLots = broker.getLiveLotSizes();
+    const effectiveLotSize = officialLotSize ?? liveLots.niftyLotSize ?? liveLots.sensexLotSize ?? 65;
     const snaps = await broker.getAccountSnapshots();
     return snaps.map((a) => {
       // In preview mode, calculate allocation for any connected account so user can preview before enabling
@@ -355,7 +371,7 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
         account: { ...a, executionEnabled: a.connected ? true : a.executionEnabled },
         capitalConfig: cap,
         optionPremium,
-        officialLotSize,
+        officialLotSize: effectiveLotSize,
       });
       return {
         accountSlot: a.accountSlot,
@@ -371,7 +387,7 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
   // ---- Capital & Execution Settings Routes ----
   app.get('/api/capital/config', async (_req, res) => {
     const cap = await repo.getCapitalConfig();
-    const previewRows = await buildCapitalPreviewRows(cap, 35, 75);
+    const previewRows = await buildCapitalPreviewRows(cap, 35);
     res.json({ ...cap, previewRows });
   });
 
@@ -390,7 +406,7 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
         ...(body.sizingMode !== undefined ? { sizingMode: normalizeSizingMode(body.sizingMode) } : {}),
       };
       const updated = await repo.updateCapitalConfig(patch);
-      const previewRows = await buildCapitalPreviewRows(updated, 35, 75);
+      const previewRows = await buildCapitalPreviewRows(updated, 35);
       res.json({ ...updated, previewRows });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save capital config.' });
@@ -409,7 +425,7 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
       const previewRows = await buildCapitalPreviewRows(
         draft,
         Number(body.referencePremium || 35),
-        Number(body.lotSize || 75)
+        body.lotSize ? Number(body.lotSize) : undefined
       );
       res.json({ previewRows });
     } catch (err) {
@@ -417,11 +433,25 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
     }
   });
 
+  app.post('/api/zero-hero/sync-instruments', async (_req, res) => {
+    const lotInfo = await syncBrokerMasterAndExpiries();
+    res.json({ ...lotInfo, message: 'Instrument master synced from Zebu MYNT.' });
+  });
+
   app.get('/api/settings/execution', async (_req, res) => {
     const cfg = await repo.getConfig();
+    let lotInfo = broker.getLiveLotSizes();
+    if (!lotInfo.niftyLotSize || !lotInfo.sensexLotSize) {
+      lotInfo = await syncBrokerMasterAndExpiries();
+    }
     res.json({
       tradingMode: cfg.executionMode === 'LIVE_AUTO' ? 'LIVE_AUTO' : 'LIVE_MANUAL',
-      lotSize: 75,
+      lotSize: lotInfo.niftyLotSize ?? 65,
+      niftyLotSize: lotInfo.niftyLotSize,
+      sensexLotSize: lotInfo.sensexLotSize,
+      niftyNextExpiry: lotInfo.niftyNextExpiry,
+      sensexNextExpiry: lotInfo.sensexNextExpiry,
+      lotSizeSource: lotInfo.source,
       lotSizeConfirmed: true,
       orderPolicy: cfg.orderExecutionPolicy,
     });
@@ -434,9 +464,15 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
       executionMode: mode,
       orderExecutionPolicy: policy,
     });
+    const lotInfo = broker.getLiveLotSizes();
     res.json({
       tradingMode: mode,
-      lotSize: Number(req.body?.lotSize || 75),
+      lotSize: lotInfo.niftyLotSize ?? Number(req.body?.lotSize || 65),
+      niftyLotSize: lotInfo.niftyLotSize,
+      sensexLotSize: lotInfo.sensexLotSize,
+      niftyNextExpiry: lotInfo.niftyNextExpiry,
+      sensexNextExpiry: lotInfo.sensexNextExpiry,
+      lotSizeSource: lotInfo.source,
       lotSizeConfirmed: Boolean(req.body?.lotSizeConfirmed),
       orderPolicy: policy,
     });

@@ -903,6 +903,139 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
     this.instrumentMasterCache = records;
   }
 
+  getLiveLotSizes(): {
+    niftyLotSize: number | null;
+    sensexLotSize: number | null;
+    niftyTickSize: number | null;
+    sensexTickSize: number | null;
+    niftyNextExpiry: string | null;
+    sensexNextExpiry: string | null;
+    source: string;
+  } {
+    const nifty = this.instrumentMasterCache
+      .filter((r) => r.index === 'NIFTY')
+      .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate))[0];
+    const sensex = this.instrumentMasterCache
+      .filter((r) => r.index === 'SENSEX')
+      .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate))[0];
+
+    return {
+      niftyLotSize: nifty?.lotSize ?? null,
+      sensexLotSize: sensex?.lotSize ?? null,
+      niftyTickSize: nifty?.tickSize ?? null,
+      sensexTickSize: sensex?.tickSize ?? null,
+      niftyNextExpiry: nifty?.expiryDate ?? null,
+      sensexNextExpiry: sensex?.expiryDate ?? null,
+      source: nifty || sensex ? 'ZEBU_LIVE_MASTER' : 'AWAITING_BROKER_SYNC',
+    };
+  }
+
+  /**
+   * Fetches live official lot size, tick size, and upcoming expiries for both
+   * NIFTY (NFO) and SENSEX (BFO) directly from Zebu MYNT SearchScrip.
+   */
+  async syncLiveInstrumentMaster(): Promise<InstrumentMasterRecord[]> {
+    const creds = this.getPrimaryActiveCredentials();
+    if (!creds) return this.instrumentMasterCache;
+
+    const months: Record<string, string> = {
+      JAN: '01',
+      FEB: '02',
+      MAR: '03',
+      APR: '04',
+      MAY: '05',
+      JUN: '06',
+      JUL: '07',
+      AUG: '08',
+      SEP: '09',
+      OCT: '10',
+      NOV: '11',
+      DEC: '12',
+    };
+
+    const parseExpiryDate = (v: Record<string, unknown>): string | null => {
+      const exd = typeof v.exd === 'string' ? v.exd.trim().toUpperCase() : '';
+      // Format: DD-MMM-YYYY (e.g. 24-DEC-2026)
+      const m1 = /^(\d{1,2})-([A-Z]{3})-(\d{4})$/.exec(exd);
+      if (m1 && months[m1[2]]) {
+        return `${m1[3]}-${months[m1[2]]}-${m1[1].padStart(2, '0')}`;
+      }
+      // Fallback from tsym: e.g. NIFTY29DEC26C25000 or SENSEX26D2484000CE
+      const tsym = typeof v.tsym === 'string' ? v.tsym.trim().toUpperCase() : '';
+      const m2 = /(\d{2})([A-Z]{3})(\d{2})/.exec(tsym);
+      if (m2 && months[m2[2]]) {
+        return `20${m2[3]}-${months[m2[2]]}-${m2[1]}`;
+      }
+      // Fallback from dname: e.g. "SENSEX 24 DEC 84500 CE"
+      const dname = typeof v.dname === 'string' ? v.dname.trim().toUpperCase() : '';
+      const m3 = /\b(\d{1,2})\s+([A-Z]{3})\b/.exec(dname);
+      if (m3 && months[m3[2]]) {
+        const nowYear = new Date().getUTCFullYear();
+        return `${nowYear}-${months[m3[2]]}-${m3[1].padStart(2, '0')}`;
+      }
+      return null;
+    };
+
+    const fetchForIndex = async (
+      index: ZeroHeroIndex,
+      exchange: 'NFO' | 'BFO',
+      strikeInterval: number
+    ): Promise<InstrumentMasterRecord[]> => {
+      try {
+        const raw = await this.postNoren<{ stat?: string; values?: Array<Record<string, unknown>> }>(
+          'SearchScrip',
+          { uid: creds.uid, exch: exchange, stext: `${index} ` },
+          creds.susertoken
+        );
+        const values = Array.isArray(raw?.values) ? raw.values : [];
+        const byExpiry = new Map<string, InstrumentMasterRecord>();
+
+        for (const v of values) {
+          const symname = String(v.symname ?? '').toUpperCase();
+          const tsym = String(v.tsym ?? '').toUpperCase();
+          if (symname && symname !== index) continue;
+          if (!symname && !tsym.startsWith(index)) continue;
+          if (v.optt !== 'CE' && v.optt !== 'PE') continue;
+
+          const ls = Number(v.ls ?? 0);
+          const ti = Number(v.ti ?? 0.05);
+          if (!Number.isFinite(ls) || ls <= 0) continue;
+
+          const expiryDate = parseExpiryDate(v);
+          if (!expiryDate) continue;
+
+          if (!byExpiry.has(expiryDate)) {
+            byExpiry.set(expiryDate, {
+              index,
+              exchange,
+              expiryDate,
+              lotSize: ls,
+              tickSize: ti > 0 ? ti : 0.05,
+              strikeInterval,
+              source: 'ZEBU_SEARCH_SCRIP',
+            });
+          }
+        }
+        return Array.from(byExpiry.values()).sort((a, b) =>
+          a.expiryDate.localeCompare(b.expiryDate)
+        );
+      } catch {
+        return [];
+      }
+    };
+
+    const [niftyRecs, sensexRecs] = await Promise.all([
+      fetchForIndex('NIFTY', 'NFO', 50),
+      fetchForIndex('SENSEX', 'BFO', 100),
+    ]);
+
+    const merged = [...niftyRecs, ...sensexRecs];
+    if (merged.length > 0) {
+      this.instrumentMasterCache = merged;
+    }
+    return this.instrumentMasterCache;
+  }
+
   async getUpcomingExpiries(index: ZeroHeroIndex): Promise<InstrumentMasterRecord[]> {
     return this.instrumentMasterCache.filter((r) => r.index === index);
   }
