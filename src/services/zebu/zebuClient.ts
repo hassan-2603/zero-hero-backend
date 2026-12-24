@@ -223,8 +223,20 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
           (v.optt === 'CE' || v.optt === 'PE') &&
           typeof v.tsym === 'string'
       );
-      // Prefer the contract whose expiry matches today's expiryDate (or nearest expiry)
-      const firstOpt = candidates[0];
+
+      // Match exact expiryDate if present in SearchScrip exd (DD-MMM-YYYY)
+      const months: Record<string, string> = {
+        JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06',
+        JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12',
+      };
+      const matchExpiry = (v: Record<string, unknown>): boolean => {
+        const exd = typeof v.exd === 'string' ? v.exd.trim().toUpperCase() : '';
+        const m = /^(\d{1,2})-([A-Z]{3})-(\d{4})$/.exec(exd);
+        if (!m || !months[m[2]]) return false;
+        return `${m[3]}-${months[m[2]]}-${m[1].padStart(2, '0')}` === params.expiryDate;
+      };
+
+      const firstOpt = candidates.find(matchExpiry) ?? candidates[0];
       if (!firstOpt?.tsym) return [];
 
       const chain = await this.postNoren<{
@@ -245,29 +257,63 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
           tsym: String(firstOpt.tsym),
           exch: exchange,
           strprc: String(atmApprox),
-          cnt: '20',
+          cnt: '15',
         },
         creds.susertoken
       );
 
       if (chain.stat !== 'Ok' || !Array.isArray(chain.values)) return [];
-      const nowMs = Date.now();
-      return chain.values
-        .filter((v) => (v.optt === 'CE' || v.optt === 'PE') && v.tsym && v.token && Number(v.lp) > 0)
-        .map((v) => ({
-          index: params.index,
-          expiryDate: params.expiryDate,
-          exchange,
-          contract: v.tsym!,
-          token: v.token!,
-          strike: Number(v.strprc ?? 0),
-          side: v.optt as 'CE' | 'PE',
-          ltp: Number(v.lp),
-          lotSize: Number(v.ls ?? (params.index === 'SENSEX' ? 20 : 65)),
-          tickSize: Number(v.ti ?? 0.05),
-          timestampMs: nowMs,
-          source: 'ZEBU_NOREN_LIVE',
-        }));
+
+      // Filter strictly to OTM CE (strike > spot) and OTM PE (strike < spot)
+      const otmContracts = chain.values.filter((v) => {
+        if ((v.optt !== 'CE' && v.optt !== 'PE') || !v.tsym || !v.token) return false;
+        const strike = Number(v.strprc ?? 0);
+        if (v.optt === 'CE') return strike > params.spotPrice;
+        return strike < params.spotPrice;
+      });
+
+      // Zebu MYNT GetOptionChain does NOT include `lp` — fetch live LTP via GetQuotes for each OTM strike
+      const quotes: Array<import('../strategies/zeroHero/zeroHeroTypes.js').OptionContractQuote> = [];
+      const batchSize = 6;
+      for (let i = 0; i < otmContracts.length; i += batchSize) {
+        const batch = otmContracts.slice(i, i + batchSize);
+        const results = await Promise.allSettled(
+          batch.map(async (v) => {
+            let ltp = Number(v.lp ?? 0);
+            if (!Number.isFinite(ltp) || ltp <= 0) {
+              const q = await this.postNoren<{ stat?: string; lp?: string }>(
+                'GetQuotes',
+                { uid: creds.uid, exch: exchange, token: String(v.token) },
+                creds.susertoken
+              );
+              if (q.stat === 'Ok' && Number(q.lp) > 0) {
+                ltp = Number(q.lp);
+              }
+            }
+            if (!Number.isFinite(ltp) || ltp <= 0) return null;
+            return {
+              index: params.index,
+              expiryDate: params.expiryDate,
+              exchange,
+              contract: v.tsym!,
+              token: v.token!,
+              strike: Number(v.strprc ?? 0),
+              side: v.optt as 'CE' | 'PE',
+              ltp,
+              lotSize: Number(v.ls ?? (params.index === 'SENSEX' ? 20 : 65)),
+              tickSize: Number(v.ti ?? 0.05),
+              timestampMs: Date.now(),
+              source: 'ZEBU_GETQUOTES_LIVE',
+            };
+          })
+        );
+        for (const r of results) {
+          if (r.status === 'fulfilled' && r.value) {
+            quotes.push(r.value);
+          }
+        }
+      }
+      return quotes;
     } catch {
       return [];
     }
@@ -804,16 +850,25 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
   async getOpenPositions(accountSlot: AccountSlot): Promise<BrokerPositionSnapshot[]> {
     const s = this.sessions.get(accountSlot)!;
     if (!s.connected || !s.sessionToken || !s.clientId) return [];
-    const rows = await this.postNoren<
-      Array<{
-        tsym?: string;
-        token?: string;
-        netqty?: string;
-        netavgprc?: string;
-        daybuyavgprc?: string;
-        daysellavgprc?: string;
-      }>
-    >('PositionBook', { uid: s.clientId, actid: s.accountId || s.clientId }, s.sessionToken);
+    let rows: Array<{
+      tsym?: string;
+      token?: string;
+      netqty?: string;
+      netavgprc?: string;
+      daybuyavgprc?: string;
+      daysellavgprc?: string;
+    }>;
+    try {
+      rows = await this.postNoren(
+        'PositionBook',
+        { uid: s.clientId, actid: s.accountId || s.clientId },
+        s.sessionToken
+      );
+    } catch (err) {
+      // Zebu MYNT returns HTTP 400 "no data" when PositionBook is empty
+      if (err instanceof Error && /no data/i.test(err.message)) return [];
+      throw err;
+    }
 
     if (!Array.isArray(rows)) return [];
     return rows.map((r) => ({
@@ -830,21 +885,26 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
   async getOpenOrders(accountSlot: AccountSlot): Promise<BrokerOpenOrderSnapshot[]> {
     const s = this.sessions.get(accountSlot)!;
     if (!s.connected || !s.sessionToken || !s.clientId) return [];
-    const rows = await this.postNoren<
-      Array<{
-        norenordno?: string;
-        tsym?: string;
-        trantype?: string;
-        prctyp?: string;
-        prc?: string;
-        trgprc?: string;
-        qty?: string;
-        fillshares?: string;
-        avgprc?: string;
-        status?: string;
-        rejreason?: string;
-      }>
-    >('OrderBook', { uid: s.clientId }, s.sessionToken);
+    let rows: Array<{
+      norenordno?: string;
+      tsym?: string;
+      trantype?: string;
+      prctyp?: string;
+      prc?: string;
+      trgprc?: string;
+      qty?: string;
+      fillshares?: string;
+      avgprc?: string;
+      status?: string;
+      rejreason?: string;
+    }>;
+    try {
+      rows = await this.postNoren('OrderBook', { uid: s.clientId }, s.sessionToken);
+    } catch (err) {
+      // Zebu MYNT returns HTTP 400 "no data" when OrderBook is empty
+      if (err instanceof Error && /no data/i.test(err.message)) return [];
+      throw err;
+    }
 
     if (!Array.isArray(rows)) return [];
     return rows.map((r) => {
@@ -888,16 +948,24 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
   async getTradeBook(accountSlot: AccountSlot): Promise<BrokerTradeSnapshot[]> {
     const s = this.sessions.get(accountSlot)!;
     if (!s.connected || !s.sessionToken || !s.clientId) return [];
-    const rows = await this.postNoren<
-      Array<{
-        norenordno?: string;
-        tsym?: string;
-        trantype?: string;
-        flqty?: string;
-        flprc?: string;
-        fltm?: string;
-      }>
-    >('TradeBook', { uid: s.clientId, actid: s.accountId || s.clientId }, s.sessionToken);
+    let rows: Array<{
+      norenordno?: string;
+      tsym?: string;
+      trantype?: string;
+      flqty?: string;
+      flprc?: string;
+      fltm?: string;
+    }>;
+    try {
+      rows = await this.postNoren(
+        'TradeBook',
+        { uid: s.clientId, actid: s.accountId || s.clientId },
+        s.sessionToken
+      );
+    } catch (err) {
+      if (err instanceof Error && /no data/i.test(err.message)) return [];
+      throw err;
+    }
 
     if (!Array.isArray(rows)) return [];
     return rows.map((r) => ({
