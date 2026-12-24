@@ -781,8 +781,32 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
       };
     }
 
-    // Never assume HTTP Ok means filled — immediately query OrderStatus
-    const statusSnap = await this.getOrderStatus(req.accountSlot, data.norenordno);
+    // Never assume HTTP Ok means filled — poll SingleOrdHist (up to 3x 250ms for non-SL orders)
+    if (prctyp === 'SL-LMT') {
+      return {
+        accepted: true,
+        brokerOrderId: data.norenordno,
+        status: 'PENDING',
+        filledQty: 0,
+        avgFillPrice: null,
+        rejectionReason: null,
+      };
+    }
+
+    let statusSnap: BrokerOpenOrderSnapshot | null = null;
+    for (let poll = 0; poll < 3; poll += 1) {
+      await new Promise((r) => setTimeout(r, 250));
+      statusSnap = await this.getOrderStatus(req.accountSlot, data.norenordno);
+      if (
+        statusSnap &&
+        (statusSnap.status === 'COMPLETE' ||
+          statusSnap.status === 'REJECTED' ||
+          statusSnap.status === 'CANCELLED')
+      ) {
+        break;
+      }
+    }
+
     return {
       accepted: true,
       brokerOrderId: data.norenordno,

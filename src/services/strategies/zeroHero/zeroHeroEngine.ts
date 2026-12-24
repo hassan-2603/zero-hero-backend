@@ -560,19 +560,39 @@ export class ZeroHeroEngine {
         updatedAt: nowIso,
       });
 
-      if (execution.filledQty > 0 && execution.avgFillPrice !== null) {
+      let fillQty = execution.filledQty;
+      let fillPrice = execution.avgFillPrice;
+
+      // Fallback: if exchange fill took slightly longer than SingleOrdHist poll, confirm via PositionBook
+      if (fillQty === 0) {
+        for (let check = 0; check < 3 && fillQty === 0; check += 1) {
+          await new Promise((r) => setTimeout(r, 1000));
+          const resolved = await this.slOrderManager.resolveWeightedAvgBuyPrice(
+            this.deps.broker,
+            outcome.accountSlot,
+            signal.contract,
+            nextCandleOpenRef
+          );
+          if (resolved.liveNetQty > 0 && resolved.avgBuyPrice > 0) {
+            fillQty = resolved.liveNetQty;
+            fillPrice = resolved.avgBuyPrice;
+          }
+        }
+      }
+
+      if (fillQty > 0 && fillPrice !== null) {
         position = this.positionManager.applyEntryFill(
           position,
-          execution.filledQty,
-          execution.avgFillPrice,
+          fillQty,
+          fillPrice,
           nowIso
         );
         position = await this.deps.repo.upsertPosition(position);
         await this.deps.repo.appendPositionEvent({
           positionId: position.id,
           eventType: 'ENTRY_FILL',
-          price: execution.avgFillPrice,
-          quantity: execution.filledQty,
+          price: fillPrice,
+          quantity: fillQty,
           details: {
             brokerOrderId: execution.brokerOrderId,
             initialSl: position.initialSlPrice,
