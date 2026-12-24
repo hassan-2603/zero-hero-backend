@@ -272,10 +272,19 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
     res.json({ accounts, message: 'Margins refreshed.' });
   });
 
-  app.post('/api/zebu/toggle', (req, res) => {
+  app.post('/api/zebu/toggle', async (req, res) => {
     const slot = Number(req.body?.accountSlot) as AccountSlot;
     const enabled = Boolean(req.body?.executionEnabled);
     const account = broker.toggleExecution(slot, enabled);
+    if (pool) {
+      await pool.query(
+        `INSERT INTO zebu_account_preferences (account_slot, execution_enabled, updated_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (account_slot) DO UPDATE
+         SET execution_enabled = EXCLUDED.execution_enabled, updated_at = NOW()`,
+        [slot, enabled]
+      );
+    }
     const accounts = broker.getAllPublicStatuses();
     wsHub.broadcast({ type: 'ZEBU_STATUS', payload: { accounts } });
     res.json({ account, accounts });
@@ -334,16 +343,19 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
     res.json({ account: result.status, accounts, message: `Account ${slot} auto-login succeeded.` });
   });
 
-  // ---- Capital & Execution Settings Routes ----
-  app.get('/api/capital/config', async (_req, res) => {
-    const cap = await repo.getCapitalConfig();
+  const buildCapitalPreviewRows = async (
+    cap: import('./services/strategies/zeroHero/zeroHeroTypes.js').CapitalSizingConfig,
+    optionPremium = 35,
+    officialLotSize = 75
+  ) => {
     const snaps = await broker.getAccountSnapshots();
-    const previewRows = snaps.map((a) => {
+    return snaps.map((a) => {
+      // In preview mode, calculate allocation for any connected account so user can preview before enabling
       const sizing = computeAccountOrderSize({
-        account: a,
+        account: { ...a, executionEnabled: a.connected ? true : a.executionEnabled },
         capitalConfig: cap,
-        optionPremium: 35,
-        officialLotSize: 75,
+        optionPremium,
+        officialLotSize,
       });
       return {
         accountSlot: a.accountSlot,
@@ -354,6 +366,12 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
         computedQty: sizing.orderQuantity,
       };
     });
+  };
+
+  // ---- Capital & Execution Settings Routes ----
+  app.get('/api/capital/config', async (_req, res) => {
+    const cap = await repo.getCapitalConfig();
+    const previewRows = await buildCapitalPreviewRows(cap, 35, 75);
     res.json({ ...cap, previewRows });
   });
 
@@ -372,23 +390,7 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
         ...(body.sizingMode !== undefined ? { sizingMode: normalizeSizingMode(body.sizingMode) } : {}),
       };
       const updated = await repo.updateCapitalConfig(patch);
-      const snaps = await broker.getAccountSnapshots();
-      const previewRows = snaps.map((a) => {
-        const sizing = computeAccountOrderSize({
-          account: a,
-          capitalConfig: updated,
-          optionPremium: 35,
-          officialLotSize: 75,
-        });
-        return {
-          accountSlot: a.accountSlot,
-          connected: a.connected,
-          availableMargin: a.availableMargin,
-          allocatedCapital: sizing.allocatedCapital,
-          computedLots: sizing.affordableLots,
-          computedQty: sizing.orderQuantity,
-        };
-      });
+      const previewRows = await buildCapitalPreviewRows(updated, 35, 75);
       res.json({ ...updated, previewRows });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save capital config.' });
@@ -404,23 +406,11 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
         ...body,
         ...(body.sizingMode !== undefined ? { sizingMode: normalizeSizingMode(body.sizingMode) } : {}),
       };
-      const snaps = await broker.getAccountSnapshots();
-      const previewRows = snaps.map((a) => {
-        const sizing = computeAccountOrderSize({
-          account: a,
-          capitalConfig: draft,
-          optionPremium: Number(body.referencePremium || 35),
-          officialLotSize: Number(body.lotSize || 75),
-        });
-        return {
-          accountSlot: a.accountSlot,
-          connected: a.connected,
-          availableMargin: a.availableMargin,
-          allocatedCapital: sizing.allocatedCapital,
-          computedLots: sizing.affordableLots,
-          computedQty: sizing.orderQuantity,
-        };
-      });
+      const previewRows = await buildCapitalPreviewRows(
+        draft,
+        Number(body.referencePremium || 35),
+        Number(body.lotSize || 75)
+      );
       res.json({ previewRows });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to preview capital sizing.' });
@@ -667,16 +657,51 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
   const server = http.createServer(app);
   wsHub.attach(server);
 
-  return { app, server, engine, repo, broker, scheduler, autoLoginScheduler, ensureMarketFeedConnected };
+  const restoreExecutionPreferences = async () => {
+    if (!pool) return;
+    try {
+      const { rows } = await pool.query(
+        'SELECT account_slot, execution_enabled FROM zebu_account_preferences'
+      );
+      for (const r of rows) {
+        const slot = Number(r.account_slot) as AccountSlot;
+        if (slot >= 1 && slot <= 4) {
+          broker.toggleExecution(slot, Boolean(r.execution_enabled));
+        }
+      }
+    } catch {
+      // ignore if table not ready
+    }
+  };
+
+  return {
+    app,
+    server,
+    engine,
+    repo,
+    broker,
+    scheduler,
+    autoLoginScheduler,
+    ensureMarketFeedConnected,
+    restoreExecutionPreferences,
+  };
 }
 
 const isMain =
   Boolean(process.argv[1]) &&
   (process.argv[1].endsWith('index.ts') || process.argv[1].endsWith('index.js'));
 if (isMain || process.env.START_SERVER === 'true') {
-  const { server, engine, broker, scheduler, autoLoginScheduler, ensureMarketFeedConnected } =
-    createAppServer();
+  const {
+    server,
+    engine,
+    broker,
+    scheduler,
+    autoLoginScheduler,
+    ensureMarketFeedConnected,
+    restoreExecutionPreferences,
+  } = createAppServer();
   void (async () => {
+    await restoreExecutionPreferences();
     const restored = await broker.restoreUnexpiredSessionsOnBoot();
     if (restored.length > 0) {
       ensureMarketFeedConnected();
