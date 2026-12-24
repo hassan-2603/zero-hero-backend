@@ -254,11 +254,25 @@ export class ExitManager {
       }
 
       // Step 4: Place freeze-sliced marketable LIMIT SELL with 3x retry (1s backoff)
+      // Always fetch fresh live LTP via Zebu GetQuotes first so a stale/dropped WebSocket at 15:15
+      // never falls back to a higher avgEntryPrice and leaves exit orders unfilled.
       const qtyToExit = Math.min(closingPos.openQty, liveNetQty);
-      const limitPrice = computeMarketableExitLimitPrice(
-        referencePrice ?? position.avgEntryPrice,
-        tickSize
-      );
+      let exitRefLtp = referencePrice ?? position.avgEntryPrice;
+      if (broker.getLiveQuote) {
+        try {
+          const freshLp = await broker.getLiveQuote(
+            position.accountSlot,
+            exchange,
+            position.instrumentToken
+          );
+          if (freshLp && freshLp > 0) {
+            exitRefLtp = freshLp;
+          }
+        } catch {
+          // Fallback to passed referencePrice
+        }
+      }
+      const limitPrice = computeMarketableExitLimitPrice(exitRefLtp, tickSize);
       const slices = sliceUnderFreezeQty({ totalQty: qtyToExit, lotSize, exchange });
       const executions: Array<Omit<AccountExecutionRecord, 'id'>> = [];
       let workingPos = closingPos;

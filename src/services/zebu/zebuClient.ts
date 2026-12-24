@@ -877,6 +877,30 @@ export class ZebuBrokerManager implements IBrokerExecutionAdapter, IInstrumentMa
     };
   }
 
+  async getLiveQuote(
+    accountSlot: AccountSlot,
+    exchange: 'NFO' | 'BFO',
+    token: string
+  ): Promise<number | null> {
+    const s = this.sessions.get(accountSlot);
+    const creds =
+      s && s.connected && s.clientId && s.sessionToken
+        ? { uid: s.clientId, susertoken: s.sessionToken }
+        : this.getPrimaryActiveCredentials();
+    if (!creds || !token) return null;
+    try {
+      const q = await this.postNoren<{ stat?: string; lp?: string }>(
+        'GetQuotes',
+        { uid: creds.uid, exch: exchange, token },
+        creds.susertoken
+      );
+      const lp = Number(q.lp);
+      return q.stat === 'Ok' && Number.isFinite(lp) && lp > 0 ? lp : null;
+    } catch {
+      return null;
+    }
+  }
+
   async getOpenPositions(accountSlot: AccountSlot): Promise<BrokerPositionSnapshot[]> {
     const s = this.sessions.get(accountSlot)!;
     if (!s.connected || !s.sessionToken || !s.clientId) return [];

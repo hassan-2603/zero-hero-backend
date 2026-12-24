@@ -441,6 +441,7 @@ export interface IBrokerExecutionAdapter {
   getOpenPositions(accountSlot: AccountSlot): Promise<BrokerPositionSnapshot[]>;
   getOpenOrders(accountSlot: AccountSlot): Promise<BrokerOpenOrderSnapshot[]>;
   getTradeBook?(accountSlot: AccountSlot): Promise<BrokerTradeSnapshot[]>;
+  getLiveQuote?(accountSlot: AccountSlot, exchange: 'NFO' | 'BFO', token: string): Promise<number | null>;
 }
 
 export type ZeroHeroWsEventType =
