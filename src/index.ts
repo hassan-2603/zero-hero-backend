@@ -357,32 +357,74 @@ export function createAppServer(options?: { repo?: IZeroHeroRepository }) {
     res.json({ ...cap, previewRows });
   });
 
+  const normalizeSizingMode = (raw: unknown): 'COMPOUNDING_PCT' | 'FIXED_CAPITAL_PCT' | 'FIXED_LOTS' => {
+    if (raw === 'FIXED_LOTS') return 'FIXED_LOTS';
+    if (raw === 'FIXED_CAPITAL_PCT') return 'FIXED_CAPITAL_PCT';
+    // Accept both 'CAPITAL_PCT' (frontend) and 'COMPOUNDING_PCT' (DB)
+    return 'COMPOUNDING_PCT';
+  };
+
   app.put('/api/capital/config', async (req, res) => {
-    const updated = await repo.updateCapitalConfig(req.body);
-    res.json(updated);
+    try {
+      const body = req.body ?? {};
+      const patch = {
+        ...body,
+        ...(body.sizingMode !== undefined ? { sizingMode: normalizeSizingMode(body.sizingMode) } : {}),
+      };
+      const updated = await repo.updateCapitalConfig(patch);
+      const snaps = await broker.getAccountSnapshots();
+      const previewRows = snaps.map((a) => {
+        const sizing = computeAccountOrderSize({
+          account: a,
+          capitalConfig: updated,
+          optionPremium: 35,
+          officialLotSize: 75,
+        });
+        return {
+          accountSlot: a.accountSlot,
+          connected: a.connected,
+          availableMargin: a.availableMargin,
+          allocatedCapital: sizing.allocatedCapital,
+          computedLots: sizing.affordableLots,
+          computedQty: sizing.orderQuantity,
+        };
+      });
+      res.json({ ...updated, previewRows });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save capital config.' });
+    }
   });
 
   app.post('/api/capital/preview', async (req, res) => {
-    const cur = await repo.getCapitalConfig();
-    const draft = { ...cur, ...req.body };
-    const snaps = await broker.getAccountSnapshots();
-    const previewRows = snaps.map((a) => {
-      const sizing = computeAccountOrderSize({
-        account: a,
-        capitalConfig: draft,
-        optionPremium: Number(req.body?.referencePremium || 35),
-        officialLotSize: Number(req.body?.lotSize || 75),
-      });
-      return {
-        accountSlot: a.accountSlot,
-        connected: a.connected,
-        availableMargin: a.availableMargin,
-        allocatedCapital: sizing.allocatedCapital,
-        computedLots: sizing.affordableLots,
-        computedQty: sizing.orderQuantity,
+    try {
+      const cur = await repo.getCapitalConfig();
+      const body = req.body ?? {};
+      const draft = {
+        ...cur,
+        ...body,
+        ...(body.sizingMode !== undefined ? { sizingMode: normalizeSizingMode(body.sizingMode) } : {}),
       };
-    });
-    res.json({ previewRows });
+      const snaps = await broker.getAccountSnapshots();
+      const previewRows = snaps.map((a) => {
+        const sizing = computeAccountOrderSize({
+          account: a,
+          capitalConfig: draft,
+          optionPremium: Number(body.referencePremium || 35),
+          officialLotSize: Number(body.lotSize || 75),
+        });
+        return {
+          accountSlot: a.accountSlot,
+          connected: a.connected,
+          availableMargin: a.availableMargin,
+          allocatedCapital: sizing.allocatedCapital,
+          computedLots: sizing.affordableLots,
+          computedQty: sizing.orderQuantity,
+        };
+      });
+      res.json({ previewRows });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to preview capital sizing.' });
+    }
   });
 
   app.get('/api/settings/execution', async (_req, res) => {
